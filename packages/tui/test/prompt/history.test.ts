@@ -1,9 +1,13 @@
 import { describe, expect, test } from "bun:test"
 import {
   appendPrompt,
+  createPromptHistoryEntry,
+  historyEntryScope,
   isDuplicateEntry,
   MAX_HISTORY_ENTRIES,
+  orderHistoryForSession,
   parsePromptHistory,
+  shouldRetainClearedPrompt,
   type PromptInfo,
 } from "../../src/prompt/history"
 
@@ -86,5 +90,66 @@ describe("prompt history", () => {
       ],
     })
     expect(appendPrompt(entry(""), entry("next")).text).toBe("next")
+  })
+
+  test("retains meaningful ctrl+c clears without filling history with short input", () => {
+    expect(shouldRetainClearedPrompt(entry("short"))).toBe(false)
+    expect(shouldRetainClearedPrompt(entry("x".repeat(20)))).toBe(true)
+    expect(
+      shouldRetainClearedPrompt(
+        entry("", [{ name: "a.png", uri: "data:image/png;base64,AAA" }]),
+      ),
+    ).toBe(true)
+  })
+
+  test("tags a Home submission with the effective newly-created session ID", () => {
+    expect(
+      createPromptHistoryEntry(entry("first prompt"), {
+        mode: "normal",
+        sessionID: "ses_created",
+        origin: "submit",
+      }),
+    ).toEqual({
+      ...entry("first prompt"),
+      mode: "normal",
+      sessionID: "ses_created",
+      origin: "submit",
+    })
+  })
+
+  test("labels legacy entries without session metadata neutrally", () => {
+    expect(historyEntryScope(entry("legacy"), "ses_1")).toBe("history")
+    expect(historyEntryScope({ ...entry("own"), sessionID: "ses_1" }, "ses_1")).toBe("current")
+    expect(historyEntryScope({ ...entry("other"), sessionID: "ses_2" }, "ses_1")).toBe("other")
+  })
+})
+
+describe("orderHistoryForSession", () => {
+  const a: PromptInfo = { ...entry("a oldest"), sessionID: "ses_1", origin: "submit" }
+  const b: PromptInfo = { ...entry("b other"), sessionID: "ses_2", origin: "submit" }
+  const c: PromptInfo = { ...entry("c newest own"), sessionID: "ses_1", origin: "stash" }
+  const d: PromptInfo = entry("d untagged")
+  const history = [a, b, c, d]
+
+  test("puts the given session first, newest first within each group", () => {
+    expect(orderHistoryForSession(history, "ses_1")).toEqual([c, a, d, b])
+  })
+
+  test("untagged entries never match the session", () => {
+    expect(orderHistoryForSession(history, "ses_2")).toEqual([b, d, c, a])
+  })
+
+  test("without a session keeps global newest-first order", () => {
+    expect(orderHistoryForSession(history)).toEqual([d, c, b, a])
+    expect(orderHistoryForSession(history, undefined)).toEqual([d, c, b, a])
+  })
+
+  test("unknown session falls back to global order", () => {
+    expect(orderHistoryForSession(history, "ses_unknown")).toEqual([d, c, b, a])
+  })
+
+  test("does not mutate the input", () => {
+    orderHistoryForSession(history, "ses_1")
+    expect(history).toEqual([a, b, c, d])
   })
 })

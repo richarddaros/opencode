@@ -2,7 +2,7 @@
 import { expect, test } from "bun:test"
 import { testRender } from "@opentui/solid"
 import { onMount } from "solid-js"
-import { DialogSessionList } from "../../../src/component/dialog-session-list"
+import { DialogSessionList, compareSessionDirectories } from "../../../src/component/dialog-session-list"
 import { ConfigProvider } from "../../../src/config"
 import { ArgsProvider } from "../../../src/context/args"
 import { ClientProvider } from "../../../src/context/client"
@@ -46,7 +46,7 @@ test("scopes sessions to the active session location", async () => {
           projectID: project,
           cost: 0,
           tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-          time: { created: 1, updated: 2 },
+          time: { created: 1, updated: Date.now() },
           title: project === "proj_b" ? "Project B session" : "Project A session",
           location: { directory: project === "proj_b" ? active : process.cwd() },
         },
@@ -128,3 +128,121 @@ test("scopes sessions to the active session location", async () => {
     await temporary[Symbol.asyncDispose]()
   }
 })
+
+test("compareSessionDirectories sorts Pinned first and directories alphabetically with numeric collation", () => {
+  expect(compareSessionDirectories("Pinned", "/a")).toBe(-1)
+  expect(compareSessionDirectories("/a", "Pinned")).toBe(1)
+  expect(compareSessionDirectories("/workspace/project2", "/workspace/project10")).toBeLessThan(0)
+  expect(compareSessionDirectories("/workspace/API", "/workspace/api")).toBeLessThan(0)
+  expect(compareSessionDirectories("/workspace/api", "/workspace/API")).toBeGreaterThan(0)
+})
+
+test("renders session status badges and opens with right arrow key", async () => {
+  const active = "/tmp/opencode/project-test"
+  const events = createEventStream()
+  const calls = createFetch((url) => {
+    if (url.pathname === "/api/location") {
+      return json({ directory: active, project: { id: "proj_test", directory: active, canonical: active } })
+    }
+    if (url.pathname !== "/api/session") return undefined
+    const parentID = url.searchParams.get("parentID")
+    if (parentID && parentID !== "null") return json({ data: [], cursor: {} })
+    return json({
+      data: [
+        {
+          id: "ses_recent",
+          projectID: "proj_test",
+          cost: 0,
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          time: { created: Date.now() - 60_000, updated: Date.now() - 30_000 },
+          title: "Recent active session",
+          location: { directory: active },
+        },
+      ],
+      cursor: {},
+    })
+  }, events)
+  const temporary = await tmpdir()
+  let storage!: ReturnType<typeof useStorage>
+  let currentRoute: ReturnType<typeof useRoute> | undefined
+  let dialogContext: ReturnType<typeof useDialog> | undefined
+
+  function Probe() {
+    const data = useData()
+    const dialog = useDialog()
+    const route = useRoute()
+    storage = useStorage()
+    currentRoute = route
+    dialogContext = dialog
+    onMount(() => {
+      data.session.remember({
+        id: "ses_recent",
+        projectID: "proj_test",
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created: Date.now() - 60_000, updated: Date.now() - 30_000 },
+        title: "Recent active session",
+        location: { directory: active },
+      })
+      route.navigate({ type: "session", sessionID: "ses_recent" })
+      dialog.replace(() => <DialogSessionList />)
+    })
+    return null
+  }
+
+  const app = await testRender(
+    () => (
+      <TestTuiContexts paths={{ state: temporary.path }}>
+        <TuiAppProvider value={{ name: "test", version: "test", channel: "test" }}>
+          <StorageProvider>
+            <ArgsProvider>
+              <ConfigProvider config={createTuiResolvedConfig()}>
+                <Keymap.Provider>
+                  <ToastProvider>
+                    <RouteProvider>
+                      <ClientProvider api={createApi(calls.fetch)}>
+                        <PermissionProvider>
+                          <DataProvider directory={process.cwd()}>
+                            <LocationProvider>
+                              <SessionTabsProvider>
+                                <ThemeProvider mode="dark" source={emptyThemeSource}>
+                                  <LocalProvider>
+                                    <DialogProvider>
+                                      <Probe />
+                                    </DialogProvider>
+                                  </LocalProvider>
+                                </ThemeProvider>
+                              </SessionTabsProvider>
+                            </LocationProvider>
+                          </DataProvider>
+                        </PermissionProvider>
+                      </ClientProvider>
+                    </RouteProvider>
+                  </ToastProvider>
+                </Keymap.Provider>
+              </ConfigProvider>
+            </ArgsProvider>
+          </StorageProvider>
+        </TuiAppProvider>
+      </TestTuiContexts>
+    ),
+    { width: 100, height: 30, kittyKeyboard: true },
+  )
+  app.renderer.start()
+
+  try {
+    const frame = await app.waitForFrame((value) => value.includes("Recent active session"))
+    expect(frame).toContain("Done")
+    expect(frame).toContain("Today")
+
+    app.mockInput.pressArrow("right")
+    await app.waitForFrame(() => dialogContext?.stack.length === 0)
+    expect(dialogContext?.stack.length).toBe(0)
+    expect(currentRoute?.data.type).toBe("session")
+  } finally {
+    app.renderer.destroy()
+    await storage.flush()
+    await temporary[Symbol.asyncDispose]()
+  }
+})
+

@@ -1,10 +1,10 @@
-import { createMemo, createResource, createSignal, onMount, Show, type JSX } from "solid-js"
+import { createEffect, createMemo, createResource, createSignal, onMount, Show, type JSX } from "solid-js"
 import path from "path"
 import type { SessionInfo } from "@opencode/client"
 import { Project } from "@opencode/schema/project"
 import { TextAttributes, type RGBA } from "@opentui/core"
 import { DIALOG_LIST_INSET, useDialog } from "../ui/dialog"
-import { DialogSelect } from "../ui/dialog-select"
+import { DialogSelect, type DialogSelectRef } from "../ui/dialog-select"
 import { useRoute } from "../context/route"
 import { useData } from "../context/data"
 import { Keymap } from "../context/keymap"
@@ -23,6 +23,20 @@ import { useConfig, useNewDesigns } from "../config"
 import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
 import { projectName } from "../util/project"
 import { useLocation } from "../context/location"
+import { tint } from "../theme/color"
+
+let lastOpenedSessionID: string | undefined
+const SESSION_DIRECTORY_COLLATOR = new Intl.Collator("en", { numeric: true, sensitivity: "base" })
+
+export function compareSessionDirectories(a: string, b: string) {
+  if (a === "Pinned") return -1
+  if (b === "Pinned") return 1
+  const result = SESSION_DIRECTORY_COLLATOR.compare(a, b)
+  if (result !== 0) return result
+  if (a < b) return -1
+  if (a > b) return 1
+  return 0
+}
 
 export function DialogSessionList() {
   const dialog = useDialog()
@@ -132,6 +146,19 @@ export function DialogSessionList() {
     const hint = quickSwitchHint()
     return hint && local.session.slots().length > 0 ? [{ title: "switch", label: hint }] : []
   })
+  let selectRef: DialogSelectRef<string> | undefined
+  const initialFocus = () => lastOpenedSessionID ?? currentSessionID()
+
+  const [restored, setRestored] = createSignal(false)
+  createEffect(() => {
+    if (restored()) return
+    const target = lastOpenedSessionID
+    if (!target) return
+    if (!sessions()?.length) return
+    selectRef?.moveTo(target)
+    setRestored(true)
+  })
+
   const currentProjectName = createMemo(() => {
     const current = data.location.info(pickerLocation())
     if (!current) return ""
@@ -155,13 +182,65 @@ export function DialogSessionList() {
       const project = data.project.get(session.projectID)
       const root = session.subpath ? path.resolve(directory, ...session.subpath.split("/").map(() => "..")) : directory
       const relative = path.relative(project?.canonical ?? root, root)
-      const footer =
+      const relativePath =
         relative.startsWith("..") || path.isAbsolute(relative)
           ? Locale.truncate(path.basename(relative), 25)
           : undefined
+      const updated = new Date(session.time.updated).toDateString()
+      const dateLabel = updated === today ? "Today" : updated.slice(4, 10)
       const slot = sessionTabs.enabled() ? undefined : slotByID.get(session.id)
       const deleting = toDelete() === session.id
-      const attention = sessionTabs.status(session.id).attention
+      const tabStatus = sessionTabs.status(session.id)
+      const attention = tabStatus.attention
+      const isRunning =
+        tabStatus.busy ||
+        data.session.status(session.id) === "running" ||
+        data.session.family(session.id).some((id) => data.session.status(id) === "running")
+      const sessionOutcome = data.session.get(session.id)?.outcome
+      const isFailed = tabStatus.unread === "error" || sessionOutcome === "failed"
+
+      const age = Date.now() - session.time.updated
+      const heat = (c: RGBA) =>
+        age < 5 * 60_000 ? c : age < 60 * 60_000 ? tint(theme.background.base, c, 0.55) : theme.text.muted
+
+      let statusInfo: { label: string; icon?: string; color: RGBA } | undefined
+      if (attention) {
+        statusInfo = {
+          label: attention === "permission" ? "Needs input" : "Waiting",
+          icon: attention === "permission" ? "!" : "?",
+          color: heat(theme.text.feedback.warning.base),
+        }
+      } else if (isRunning) {
+        statusInfo = {
+          label: "Working",
+          icon: undefined,
+          color: theme.text.action.primary.base,
+        }
+      } else if (isFailed) {
+        statusInfo = {
+          label: "Interrupted",
+          icon: "✕",
+          color: theme.text.muted,
+        }
+      } else if (age < 30 * 60_000) {
+        statusInfo = {
+          label: "Done",
+          icon: "✓",
+          color: heat(theme.text.feedback.success.base),
+        }
+      }
+
+      const footer = statusInfo ? (
+        <>
+          <span style={{ fg: statusInfo.color }}>{statusInfo.label}</span>
+          <span style={{ fg: theme.text.muted }}>{` · ${dateLabel}`}</span>
+        </>
+      ) : relativePath ? (
+        `${relativePath} · ${dateLabel}`
+      ) : (
+        dateLabel
+      )
+
       return {
         title: deleting
           ? `Press ${shortcuts.get("session.delete")} again to confirm`
@@ -174,9 +253,8 @@ export function DialogSessionList() {
         gutter: sessionStatusGutter(
           theme,
           attention,
-          !attention &&
-            (data.session.status(session.id) === "running" ||
-              data.session.family(session.id).some((id) => data.session.status(id) === "running")),
+          isRunning,
+          statusInfo?.icon ? { icon: statusInfo.icon, color: statusInfo.color } : undefined,
           slot === undefined ? undefined : () => <text fg={theme.hue.accent[200]}>{slot}</text>,
         ),
       }
@@ -184,10 +262,7 @@ export function DialogSessionList() {
 
     const remaining = sessions()
       .filter((session) => !session.parentID && !pinnedSet.has(session.id))
-      .map((session) => {
-        const date = new Date(session.time.updated).toDateString()
-        return option(session, date === today ? "Today" : date)
-      })
+      .map((session) => option(session, session.location.directory))
 
     return [...pinned.map((sessionID) => option(sessionMap.get(sessionID)!, "Pinned")), ...remaining]
   })
@@ -196,6 +271,7 @@ export function DialogSessionList() {
 
   return (
     <DialogSelect
+      ref={(ref) => (selectRef = ref)}
       title="Sessions"
       titleView={
         <box flexDirection="row">
@@ -212,8 +288,13 @@ export function DialogSessionList() {
         !allProjects() && currentProjectName() ? `Search sessions in ${currentProjectName()}` : "Search sessions"
       }
       options={options()}
+      categorySort={compareSessionDirectories}
+      fullHeight={true}
+      scrollbarVisible={true}
+      preserveSelection={true}
       skipFilter={true}
-      current={currentSessionID()}
+      current={initialFocus()}
+      focusTarget={initialFocus()}
       onFilter={(query) => {
         setFilter(query)
         setSearch(query)
@@ -227,6 +308,21 @@ export function DialogSessionList() {
             void updatePrefs((draft) => {
               draft.allProjects = !draft.allProjects
             }).catch(() => {})
+          },
+        },
+        {
+          bind: "right",
+          title: "Open session",
+          group: "Dialog",
+          run: () => {
+            const filter = selectRef?.filter ?? ""
+            if (filter !== "") return
+            const current = selectRef?.selected
+            if (current) {
+              lastOpenedSessionID = current.value
+              route.navigate({ type: "session", sessionID: current.value })
+              dialog.clear()
+            }
           },
         },
       ]}
@@ -246,6 +342,7 @@ export function DialogSessionList() {
       }
       onMove={() => setToDelete(undefined)}
       onSelect={(option) => {
+        lastOpenedSessionID = option.value
         route.navigate({ type: "session", sessionID: option.value })
         dialog.clear()
       }}
@@ -264,6 +361,7 @@ export function DialogSessionList() {
               setToDelete(option.value)
               return
             }
+            if (lastOpenedSessionID === option.value) lastOpenedSessionID = undefined
             void client.api.session
               .remove({ sessionID: option.value })
               .then(() => {
@@ -291,6 +389,7 @@ export function DialogSessionList() {
         },
       ]}
       footerHints={[
+        { title: "open", label: "→" },
         ...(newDesigns() ? [] : quickSwitchFooterHints()),
         { title: allProjects() ? "current directory" : "all projects", label: "ctrl+a", side: "right" },
       ]}
@@ -308,18 +407,32 @@ export function sessionStatusGutter(
   theme: ReturnType<ReturnType<typeof useTheme>["surface"]>,
   attention: "permission" | "question" | false,
   running: boolean,
+  statusIcon?: { icon: string; color: RGBA } | (() => JSX.Element),
   fallback?: () => JSX.Element,
 ) {
   if (attention) {
-    return (color: RGBA) => (
+    const icon = attention === "permission" ? "!" : "?"
+    const color =
+      typeof statusIcon === "object" && statusIcon !== null && "color" in statusIcon
+        ? statusIcon.color
+        : theme.text.feedback.warning.base
+    return (fg: RGBA) => (
       <text
-        fg={color === theme.text.action.primary.focused ? color : theme.text.feedback.warning.base}
+        fg={fg === theme.text.action.primary.focused ? fg : color}
         attributes={TextAttributes.BOLD}
       >
-        {attention === "permission" ? "!" : "?"}
+        {icon}
       </text>
     )
   }
   if (running) return (color: RGBA) => <Spinner color={color} />
-  return fallback
+  if (typeof statusIcon === "object" && statusIcon !== null && "icon" in statusIcon) {
+    return (fg: RGBA) => (
+      <text fg={fg === theme.text.action.primary.focused ? fg : statusIcon.color}>
+        {statusIcon.icon}
+      </text>
+    )
+  }
+  const effectiveFallback = typeof statusIcon === "function" ? statusIcon : fallback
+  return effectiveFallback
 }

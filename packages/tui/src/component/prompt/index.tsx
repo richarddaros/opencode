@@ -70,6 +70,19 @@ import { directoryRecentValue } from "../../prompt/directory-completion"
 import { useWorkingDirectoryActions } from "../../ui/working-directory-actions"
 import { truncateFilePath } from "../../ui/file-path"
 import { PromptMetadataRow } from "./metadata"
+import { createStashArm, type StashGesture } from "../../prompt/stash-arm"
+import {
+  promptHistoryBadgeLabel,
+  resolvePromptFooterState,
+  type PromptHistoryBadge,
+  type PromptFooterNotice,
+} from "../../prompt/footer"
+import {
+  historyEntryScope,
+  createPromptHistoryEntry,
+  shouldRetainClearedPrompt,
+} from "../../prompt/history"
+import { DialogSessionList } from "../dialog-session-list"
 
 export type PromptProps = {
   sessionID?: string
@@ -89,6 +102,8 @@ export type PromptRef = {
   focused: boolean
   current: PromptInfo
   mode: "normal" | "shell"
+  cursorAtStart?: boolean
+  stashAndClear?(): "armed" | "stashed"
   setMode(mode: "normal" | "shell"): void
   set(prompt: PromptInfo): void
   reset(): void
@@ -97,7 +112,6 @@ export type PromptRef = {
   submit(): void
 }
 
-const DRAFT_RETENTION_MIN_CHARS = 20
 const revealedPromptMetadata = new WeakSet<object>()
 
 function randomIndex(count: number) {
@@ -360,12 +374,40 @@ export function Prompt(props: PromptProps) {
     extmarkToPart: Map<number, PromptPartRef>
     interrupt: number
     placeholder: number
+    stashArm: StashGesture | null
+    historyBadge: PromptHistoryBadge | null
   }>({
     placeholder: randomIndex(list().length),
     prompt: emptyPrompt(),
     mode: "normal",
     extmarkToPart: new Map(),
     interrupt: 0,
+    stashArm: null,
+    historyBadge: null,
+  })
+
+  const stashArm = createStashArm({
+    current: () => store.stashArm,
+    set: (value) => setStore("stashArm", value),
+  })
+  onCleanup(() => stashArm.dispose())
+
+  const footerState = createMemo(() =>
+    resolvePromptFooterState({
+      status: status(),
+      stashArm: store.stashArm,
+      historyBadge: store.historyBadge,
+    }),
+  )
+  const busyFooterNotice = createMemo(() => {
+    const state = footerState()
+    if (state.type !== "busy") return undefined
+    return state.notice ?? undefined
+  })
+  const idleFooterNotice = createMemo(() => {
+    const state = footerState()
+    if (state.type === "stash" || state.type === "history") return state
+    return undefined
   })
   let disposed = false
   let pasteQueue = Promise.resolve()
@@ -501,13 +543,21 @@ export function Prompt(props: PromptProps) {
         name: "session.interrupt",
         category: "Session",
         palette: undefined,
-        enabled: status() === "running",
+        enabled: status() === "running" || store.prompt.text !== "",
         run: () => {
           if (auto()?.visible) return
           if (!input.focused) return
           // TODO: this should be its own command
           if (store.mode === "shell") {
             setStore("mode", "normal")
+            return
+          }
+          // With text typed, escape stashes the draft into the prompt history
+          // on a confirmed double press instead of interrupting the session.
+          if (store.prompt.text !== "") {
+            if (!stashArm.press("esc")) return
+            stashAndClear()
+            dialog.clear()
             return
           }
           if (!props.sessionID) return
@@ -677,6 +727,14 @@ export function Prompt(props: PromptProps) {
     get mode() {
       return store.mode
     },
+    get cursorAtStart() {
+      return !disabled() && input !== undefined && input.visualCursor.offset === 0
+    },
+    stashAndClear() {
+      if (!stashArm.press("left")) return "armed"
+      stashAndClear()
+      return "stashed"
+    },
     focus() {
       if (disabled()) return
       input.focus()
@@ -706,6 +764,43 @@ export function Prompt(props: PromptProps) {
     setStore("prompt", emptyPrompt())
     setStore("extmarkToPart", new Map())
     input.clear()
+  }
+
+  function stashAndClear() {
+    if (
+      store.prompt.text === "" &&
+      (store.prompt.files?.length ?? 0) === 0 &&
+      (store.prompt.agents?.length ?? 0) === 0 &&
+      (store.prompt.skills?.length ?? 0) === 0 &&
+      store.prompt.pasted.length === 0
+    ) {
+      return
+    }
+    history.append(
+      createPromptHistoryEntry(store.prompt, {
+        mode: store.mode,
+        sessionID: props.sessionID,
+        origin: "stash",
+      }),
+    )
+    setStore("historyBadge", null)
+    resetComposer()
+  }
+
+  function historyBadgeFor(item: PromptInfo): PromptHistoryBadge | null {
+    if (
+      item.text === "" &&
+      (item.files?.length ?? 0) === 0 &&
+      (item.agents?.length ?? 0) === 0 &&
+      (item.skills?.length ?? 0) === 0
+    ) {
+      return null
+    }
+    return {
+      text: item.text,
+      scope: historyEntryScope(item, props.sessionID),
+      origin: item.origin,
+    }
   }
 
   // Captured once: the session route is keyed by sessionID, so this Prompt
@@ -980,6 +1075,18 @@ export function Prompt(props: PromptProps) {
             setStore("mode", "shell")
           },
         },
+        {
+          bind: "left",
+          title: "Navigate to sessions list",
+          group: "Prompt",
+          run: () => {
+            if (store.prompt.text !== "") {
+              if (!stashArm.press("left")) return
+              stashAndClear()
+            }
+            dialog.replace(() => <DialogSessionList />)
+          },
+        },
       ],
     }
   })
@@ -1038,13 +1145,14 @@ export function Prompt(props: PromptProps) {
               return
             }
 
-            const item = history.move(-1, input.plainText)
+            const item = history.move(-1, input.plainText, props.sessionID)
             if (!item) return false
             input.setText(item.text)
             setStore("prompt", item)
             setStore("mode", item.mode ?? "normal")
             restoreExtmarksFromPrompt(item)
             input.cursorOffset = 0
+            setStore("historyBadge", historyBadgeFor(item))
           },
         },
       ],
@@ -1077,13 +1185,14 @@ export function Prompt(props: PromptProps) {
               return
             }
 
-            const item = history.move(1, input.plainText)
+            const item = history.move(1, input.plainText, props.sessionID)
             if (!item) return false
             input.setText(item.text)
             setStore("prompt", item)
             setStore("mode", item.mode ?? "normal")
             restoreExtmarksFromPrompt(item)
             input.cursorOffset = input.plainText.length
+            setStore("historyBadge", historyBadgeFor(item))
           },
         },
       ],
@@ -1303,7 +1412,14 @@ export function Prompt(props: PromptProps) {
       })
       return true
     }
-    history.append(entry)
+    history.append(
+      createPromptHistoryEntry(entry, {
+        mode: currentMode,
+        sessionID: target,
+        origin: "submit",
+      }),
+    )
+    setStore("historyBadge", null)
     if (currentMode === "shell") {
       move.startSubmit()
       const send = () => client.api.session.shell({ sessionID: target, command: inputText })
@@ -1513,17 +1629,16 @@ export function Prompt(props: PromptProps) {
   }
 
   function clearPrompt() {
-    if (
-      store.prompt.text.trim().length >= DRAFT_RETENTION_MIN_CHARS ||
-      store.prompt.pasted.length > 0 ||
-      (store.prompt.files?.length ?? 0) > 0 ||
-      (store.prompt.agents?.length ?? 0) > 0
-    ) {
-      history.append({
-        ...store.prompt,
-        mode: store.mode,
-      })
+    if (shouldRetainClearedPrompt(store.prompt)) {
+      history.append(
+        createPromptHistoryEntry(store.prompt, {
+          mode: store.mode,
+          sessionID: props.sessionID,
+          origin: "stash",
+        }),
+      )
     }
+    setStore("historyBadge", null)
     resetComposer()
   }
 
@@ -1654,6 +1769,29 @@ export function Prompt(props: PromptProps) {
 
   const promptBg = createMemo(() => theme.decrease(theme.background.raised.base))
 
+  function renderFooterNotice(notice: PromptFooterNotice) {
+    if (notice.type === "stash") {
+      return (
+        <box paddingLeft={1}>
+          <text fg={theme.text.action.primary.base}>
+            {notice.gesture === "esc" ? "esc " : "← "}
+            <span style={{ fg: theme.text.muted }}>
+              {notice.gesture === "esc" ? "again to clear · saves draft" : "again for sessions · saves draft"}
+            </span>
+          </text>
+        </box>
+      )
+    }
+    return (
+      <box paddingLeft={1}>
+        <text fg={notice.badge.scope === "current" ? theme.hue.accent[500] : theme.text.muted}>
+          ↑ {promptHistoryBadgeLabel(notice.badge.scope)}
+          {notice.badge.origin === "stash" ? " · stashed" : ""}
+        </text>
+      </box>
+    )
+  }
+
   return (
     <>
       <box ref={(r: BoxRenderable) => (anchor = r)} visible={props.visible !== false} width="100%">
@@ -1758,6 +1896,8 @@ export function Prompt(props: PromptProps) {
                 auto()?.onInput(value)
                 syncExtmarksWithPromptParts()
                 setCursorVersion((value) => value + 1)
+                if (store.stashArm) stashArm.clear()
+                if (store.historyBadge && store.historyBadge.text !== value) setStore("historyBadge", null)
               }}
               onCursorChange={() => setCursorVersion((value) => value + 1)}
               onKeyDown={(e: { preventDefault(): void }) => {
@@ -1887,6 +2027,9 @@ export function Prompt(props: PromptProps) {
                 }}
               >
                 <Switch>
+                  <Match when={busyFooterNotice()}>
+                    {(notice) => renderFooterNotice(notice())}
+                  </Match>
                   <Match when={status() === "running"}>
                     <box flexDirection="row" gap={1} flexGrow={1} justifyContent="flex-start">
                       <box marginLeft={1}>
@@ -1903,6 +2046,9 @@ export function Prompt(props: PromptProps) {
                         flash={theme.decrease(theme.text.feedback.warning.base, 2)}
                       />
                     </box>
+                  </Match>
+                  <Match when={idleFooterNotice()}>
+                    {(notice) => renderFooterNotice(notice())}
                   </Match>
                   <Match when={move.progress()}>
                     {(progress) => (

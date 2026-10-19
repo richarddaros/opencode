@@ -64,6 +64,7 @@ import { useEditorContext } from "../../context/editor"
 import { useDialog } from "../../ui/dialog"
 import { DialogSelect } from "../../ui/dialog-select"
 import { DialogSessionRename } from "../../component/dialog-session-rename"
+import { DialogSessionList } from "../../component/dialog-session-list"
 import { DialogImagePreview } from "../../component/dialog-image-preview"
 import { statusLabel } from "../../component/dialog-workspace-file-changes"
 import { DialogMessage } from "./dialog-message"
@@ -898,6 +899,28 @@ export function Session(props: {
       run: () => {
         toBottom()
         dialog.clear()
+      },
+    },
+    {
+      id: "session.navigate_sessions",
+      title: "Sessions list",
+      group: "Session",
+      bind: "left",
+      palette: undefined,
+      enabled: () => {
+        if (session()?.parentID) return false
+        if (dialog.stack.length > 0) return false
+        const prompt = promptRef.current
+        if (!prompt) return true
+        if (prompt.current.text === "") return true
+        return prompt.cursorAtStart ?? false
+      },
+      run: () => {
+        const prompt = promptRef.current
+        if (prompt && prompt.current.text !== "") {
+          if (prompt.stashAndClear?.() === "armed") return
+        }
+        dialog.replace(() => <DialogSessionList />)
       },
     },
   ]

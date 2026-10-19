@@ -8,6 +8,7 @@ import { batch, createSignal, onCleanup, onMount } from "solid-js"
 import { dialogWidth } from "../../../src/ui/dialog"
 import {
   dialogSelectContentWidth,
+  sortDialogSelectGroups,
   type DialogSelectOption,
   type DialogSelectProps,
 } from "../../../src/ui/dialog-select"
@@ -665,4 +666,18 @@ test("keeps the first row selected when current is only a marker", async () => {
   } finally {
     select.app.renderer.destroy()
   }
+})
+
+test("sortDialogSelectGroups preserves order without categorySort and sorts by category when provided", () => {
+  const groups: [string, DialogSelectOption<string>[]][] = [
+    ["zebra", [{ title: "Z", value: "z" }]],
+    ["apple", [{ title: "A", value: "a" }]],
+    ["mango", [{ title: "M", value: "m" }]],
+  ]
+  expect(sortDialogSelectGroups(groups)).toEqual(groups)
+  expect(sortDialogSelectGroups(groups, (a, b) => a.localeCompare(b))).toEqual([
+    ["apple", [{ title: "A", value: "a" }]],
+    ["mango", [{ title: "M", value: "m" }]],
+    ["zebra", [{ title: "Z", value: "z" }]],
+  ])
 })

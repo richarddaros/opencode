@@ -43,6 +43,9 @@ export interface DialogSelectProps<T> {
   renderFilter?: boolean
   locked?: boolean
   preserveSelection?: boolean
+  categorySort?: (a: string, b: string) => number
+  fullHeight?: boolean
+  scrollbarVisible?: boolean
   actions?: DialogSelectAction<T>[]
   footerHints?: {
     title: string
@@ -120,6 +123,14 @@ export type DialogSelectRef<T> = {
   selected: DialogSelectOption<T> | undefined
   setFilter(value: string): void
   moveTo(value: T): void
+}
+
+export function sortDialogSelectGroups<T>(
+  groups: [string, DialogSelectOption<T>[]][],
+  categorySort?: (a: string, b: string) => number,
+) {
+  if (!categorySort) return groups
+  return groups.toSorted(([a], [b]) => categorySort(a, b))
 }
 
 export function DialogSelect<T>(props: DialogSelectProps<T>) {
@@ -227,7 +238,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
       // mapValues((x) => x.sort((a, b) => a.title.localeCompare(b.title))),
       entries(),
     )
-    return result
+    return sortDialogSelectGroups(result, props.categorySort)
   })
 
   const flat = createMemo(() => {
@@ -248,7 +259,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
   const dimensions = useTerminalDimensions()
   const limit = createMemo(() => Math.floor(dimensions().height / 2) - 6)
   // Under new designs an overflowing list gives its last row to a "…" indicator.
-  const overflows = createMemo(() => newDesigns() && rows() > limit())
+  const overflows = createMemo(() => !props.fullHeight && newDesigns() && rows() > limit())
   const height = createMemo(() => Math.min(rows(), limit()) - (overflows() ? 1 : 0))
   // Computed once here so per-row details do not each call useTerminalDimensions(),
   // which registers one renderer resize listener per mounted row.
@@ -724,7 +735,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
             // Under new designs rows run edge to edge: a 1-cell gutter holds the selection bar on the left.
             paddingLeft={newDesigns() ? 0 : 1}
             paddingRight={newDesigns() ? 0 : 1}
-            scrollbarOptions={{ visible: false }}
+            scrollbarOptions={{ visible: props.scrollbarVisible ?? false }}
             scrollAcceleration={scrollAcceleration()}
             ref={(r: ScrollBoxRenderable) => {
               scroll = r
@@ -732,7 +743,9 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
               r.content.on("resize", updateMoreBelow)
               r.viewport.on("resize", updateMoreBelow)
             }}
-            maxHeight={height()}
+            maxHeight={props.fullHeight ? undefined : height()}
+            flexGrow={props.fullHeight ? 1 : undefined}
+            minHeight={props.fullHeight ? 0 : undefined}
           >
             <For each={grouped()}>
               {([category, options], index) => (

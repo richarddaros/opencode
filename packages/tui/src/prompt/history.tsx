@@ -20,6 +20,8 @@ export type PastedText = {
 export type PromptInfo = Types.DeepMutable<Pick<PromptInput.Prompt, "text" | "files" | "agents" | "skills">> & {
   pasted: PastedText[]
   mode?: "normal" | "shell"
+  sessionID?: string
+  origin?: "submit" | "stash"
 }
 
 export type PromptPartRef = {
@@ -28,6 +30,46 @@ export type PromptPartRef = {
 }
 
 export const emptyPrompt = (): PromptInfo => ({ text: "", files: [], agents: [], skills: [], pasted: [] })
+
+export const DRAFT_RETENTION_MIN_CHARS = 20
+
+export function shouldRetainClearedPrompt(prompt: PromptInfo) {
+  return (
+    prompt.text.trim().length >= DRAFT_RETENTION_MIN_CHARS ||
+    prompt.pasted.length > 0 ||
+    (prompt.files?.length ?? 0) > 0 ||
+    (prompt.agents?.length ?? 0) > 0 ||
+    (prompt.skills?.length ?? 0) > 0
+  )
+}
+
+export function createPromptHistoryEntry(
+  prompt: PromptInfo,
+  metadata: Pick<PromptInfo, "mode" | "sessionID" | "origin">,
+): PromptInfo {
+  return {
+    ...prompt,
+    ...metadata,
+  }
+}
+
+export type PromptHistoryScope = "current" | "other" | "history"
+
+export function historyEntryScope(item: PromptInfo, sessionID?: string): PromptHistoryScope {
+  if (!item.sessionID) return "history"
+  return item.sessionID === sessionID ? "current" : "other"
+}
+
+// Browsing order: entries from the given session first (newest first), then
+// everything else (newest first). Entries without a sessionID never match.
+export function orderHistoryForSession(history: PromptInfo[], sessionID?: string) {
+  const reversed = history.toReversed()
+  if (!sessionID) return reversed
+  return [
+    ...reversed.filter((item) => item.sessionID === sessionID),
+    ...reversed.filter((item) => item.sessionID !== sessionID),
+  ]
+}
 
 // Part ranges are textarea offsets, so shift by display width rather than string length.
 export function appendPrompt(prompt: PromptInfo, following: PromptInfo): PromptInfo {
@@ -103,16 +145,16 @@ export const { use: usePromptHistory, provider: PromptHistoryProvider } = create
     const [store, setStore] = createStore({ index: 0, history: [] as PromptInfo[] })
 
     return {
-      move(direction: 1 | -1, input: string) {
+      move(direction: 1 | -1, input: string, sessionID?: string) {
         if (!store.history.length) return undefined
-        const current = store.history.at(store.index)
-        if (!current) return undefined
-        if (current.text !== input && input.length) return
+        const sequence = orderHistoryForSession(store.history, sessionID)
+        const current = store.index === 0 ? undefined : sequence.at(-store.index - 1)
+        if (current && current.text !== input && input.length) return
         const next = store.index + direction
-        if (Math.abs(next) > store.history.length || next > 0) return
+        if (Math.abs(next) > sequence.length || next > 0) return
         setStore("index", next)
         if (next === 0) return emptyPrompt()
-        return store.history.at(next)
+        return sequence.at(-next - 1)
       },
       append(item: PromptInfo) {
         const entry = structuredClone(unwrap(item))
