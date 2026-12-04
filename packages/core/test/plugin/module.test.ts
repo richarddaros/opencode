@@ -494,3 +494,73 @@ for (const target of ["policy-fixture@1.2.3", "@scope/policy-fixture@1.2.3"]) {
     }),
   )
 }
+
+it.live("loads legacy { id, server } plugin and isolates per-event handler errors", () =>
+  Effect.gen(function* () {
+    const directory = yield* tmpdirScoped()
+    const pluginDir = path.join(directory.path, "legacy-server-plugin")
+    const entry = path.join(pluginDir, "index.ts")
+    const logFile = path.join(directory.path, "events.log")
+    yield* Effect.promise(() =>
+      Bun.write(
+        entry,
+        `
+        import { appendFileSync } from "node:fs"
+        let count = 0
+        export default {
+          id: "legacy-server",
+          async server() {
+            return {
+              async event({ event }) {
+                count += 1
+                if (count === 1) throw new Error("transient event failure")
+                appendFileSync(${JSON.stringify(logFile)}, String(count) + ":" + String(event?.type ?? "unknown") + "\\n")
+              },
+            }
+          },
+        }
+        `,
+      ),
+    )
+
+    const modules = yield* PluginModule.make()
+    const loaded = yield* modules.load({ type: "add", target: pluginDir, options: {} })
+    if ("pending" in loaded || "blocked" in loaded) return yield* Effect.die(new Error("Plugin was not loaded"))
+    expect(loaded.id).toBe("legacy-server")
+
+    const plugins = yield* Plugin.Service
+    yield* plugins.activate([loaded])
+    yield* plugins.awaitActivation
+    // Let the background `for await (const event of context.event.subscribe())` attach its Bus subscription.
+    yield* Effect.promise(() => Bun.sleep(50))
+
+    // Trigger two bus events via Bus.Service directly
+    const { Bus } = yield* Effect.promise(() => import("@opencode/core/bus"))
+    const bus = yield* Bus.Service
+    const { Permission } = yield* Effect.promise(() => import("@opencode/core/permission"))
+    const { Session } = yield* Effect.promise(() => import("@opencode/core/session"))
+    yield* bus.publish(Permission.Event.Replied, {
+      sessionID: Session.ID.make("ses_legacy_1"),
+      requestID: Permission.ID.create("per_legacy_1"),
+      reply: "once",
+    })
+    yield* bus.publish(Permission.Event.Replied, {
+      sessionID: Session.ID.make("ses_legacy_1"),
+      requestID: Permission.ID.create("per_legacy_2"),
+      reply: "once",
+    })
+
+    const content = yield* Effect.promise(async () => {
+      for (let i = 0; i < 40; i++) {
+        const file = Bun.file(logFile)
+        if (await file.exists()) {
+          const text = await file.text()
+          if (text.length > 0) return text
+        }
+        await Bun.sleep(25)
+      }
+      return ""
+    })
+    expect(content).toContain("2:permission.replied")
+  }),
+)

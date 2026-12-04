@@ -92,7 +92,7 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
     agent: Flag.String("agent").pipe(Flag.withDescription("Agent to use"), Flag.optional),
     model: Flag.String("model").pipe(
       Flag.withAlias("m"),
-      Flag.withDescription("Model to use in the format provider/model#variant"),
+      Flag.withDescription("Model to use in the format provider/model"),
       Flag.optional,
     ),
   },

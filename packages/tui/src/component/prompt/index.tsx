@@ -1883,7 +1883,7 @@ export function Prompt(props: PromptProps) {
     }
     return (
       <box paddingLeft={1}>
-        <text fg={notice.badge.scope === "current" ? theme.hue.accent[500] : theme.text.muted}>
+        <text fg={notice.badge.scope === "current" ? theme.text.action.primary.base : theme.text.muted}>
           ↑ {promptHistoryBadgeLabel(notice.badge.scope)}
           {notice.badge.origin === "stash" ? " · stashed" : ""}
         </text>

@@ -126,6 +126,18 @@ test("a manual agent switch supersedes the CLI agent after its commit", async ()
   expect(setup.local.agent.current()?.id).toBe("plan")
 })
 
+test("a manual agent switch on home overrides the CLI agent", async () => {
+  await using setup = await renderLocal({
+    args: { agent: "build" },
+    agents: [agent("build"), agent("plan")],
+  })
+  expect(setup.local.agent.current()?.id).toBe("build")
+  setup.local.agent.set("plan")
+  expect(setup.local.agent.current()?.id).toBe("plan")
+  setup.local.agent.move(1)
+  expect(setup.local.agent.current()?.id).toBe("build")
+})
+
 test("a session switched to a hidden agent reports it as current without listing it", async () => {
   await using setup = await renderLocal({
     agents: [agent("build"), agent("plan"), { ...agent("helper"), hidden: true }],

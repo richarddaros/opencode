@@ -213,7 +213,11 @@ const loadServer = Effect.fn("PluginModule.loadServer")(function* (
               void (async () => {
                 try {
                   for await (const event of context.event.subscribe()) {
-                    await onEvent({ event })
+                    try {
+                      await onEvent({ event })
+                    } catch (error) {
+                      console.error(`Legacy server plugin "${value.id}" event handler failed:`, error)
+                    }
                   }
                 } catch {}
               })()

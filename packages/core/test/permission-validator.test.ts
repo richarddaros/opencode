@@ -184,6 +184,39 @@ describe("Permission with validator interception", () => {
       yield* Fiber.join(fiber)
     }),
   )
+
+  it.effect("cancels in-flight validator on fiber interruption without leaving a pending ask", () =>
+    Effect.gen(function* () {
+      const permissions = yield* Permission.Service
+      const sessionID = Session.ID.make("ses_interrupt_validator")
+      const started = yield* Deferred.make<void>()
+      const never = yield* Deferred.make<void>()
+
+      yield* setup(sessionID)
+
+      if (permissions.registerValidator) {
+        yield* permissions.registerValidator(() =>
+          Effect.gen(function* () {
+            yield* Deferred.succeed(started, undefined)
+            yield* Deferred.await(never)
+            return { verdict: "allow" as const }
+          }),
+        )
+      }
+
+      const fiber = yield* permissions
+        .assert({
+          sessionID,
+          action: "bash",
+          resources: ["sleep 10"],
+        })
+        .pipe(Effect.forkChild)
+
+      yield* Deferred.await(started)
+      yield* Fiber.interrupt(fiber)
+      expect(yield* permissions.forSession(sessionID)).toHaveLength(0)
+    }),
+  )
 })
 
 const testModelInfo = Model.Info.make(Model.Info.default(Provider.ID.make("test-provider"), Model.ID.make("validator")))
@@ -284,13 +317,15 @@ function setupValidatorAgent(sessionID: Session.ID) {
 }
 
 describe("PermissionValidator runtime with @opencode/ai/effect", () => {
-  const responses: Array<() => Effect.Effect<ReturnType<typeof textResponse>, AIError>> = []
+  const responses: Array<() => Effect.Effect<TextResponse, AIError>> = []
   let active = 0
   let maxConcurrent = 0
+  let llmCalls = 0
 
   const itRuntime = testEffect(
     buildValidatorRuntime(() =>
       Effect.gen(function* () {
+        llmCalls += 1
         const next = responses.shift()
         if (!next) return textResponse("ALLOW")
         active += 1
@@ -391,17 +426,41 @@ describe("PermissionValidator runtime with @opencode/ai/effect", () => {
       expect((yield* Fiber.join(second))?.verdict).toBe("allow")
       expect(maxConcurrent).toBe(1)
 
+      // Payload truncation returns uncertain without calling LLM
+      const callsBeforeTrunc = llmCalls
+      const truncated = yield* validator.validate({
+        sessionID,
+        action: "bash",
+        resources: ["x".repeat(400)],
+      })
+      expect(truncated).toEqual({
+        verdict: "uncertain",
+        reason: "payload truncated",
+        model: "test-provider/validator",
+      })
+      expect(llmCalls).toBe(callsBeforeTrunc)
+
       // Audit rows persisted in permission_decisions
       const rows = yield* store.listBySession(sessionID)
-      expect(rows.map((r) => r.verdict)).toEqual(["allow", "deny", "uncertain", "fallback", "allow", "allow"])
+      expect(rows.map((r) => r.verdict)).toEqual([
+        "allow",
+        "deny",
+        "uncertain",
+        "fallback",
+        "allow",
+        "allow",
+        "uncertain",
+      ])
       expect(rows.every((r) => r.model === "test-provider/validator")).toBe(true)
 
-      // health() exercises ai.request + Message.text + caching
+      // health() exercises ai.request + Message.text + proves TTL cache avoids a second LLM call
+      const callsBeforeHealth = llmCalls
       responses.push(() => Effect.succeed(textResponse("ALLOW")))
       const h1 = yield* validator.health()
       const h2 = yield* validator.health()
       expect(h1).toEqual({ ok: true, model: "test-provider/validator" })
       expect(h2).toEqual(h1)
+      expect(llmCalls).toBe(callsBeforeHealth + 1)
     }),
   )
 })

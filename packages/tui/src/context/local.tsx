@@ -116,7 +116,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
                 (draft ? undefined : args.agent) ??
                 data.session.get(route.data.sessionID)?.agent ??
                 agentStore.current)
-              : (args.agent ?? agentStore.current)
+              : (agentStore.current ?? args.agent)
           // A command can switch the session to a hidden agent, which stays out of the list but is still in use.
           return primaryAgents().find((agent) => agent.id === selected) ?? agents().at(0)
         },
