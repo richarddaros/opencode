@@ -1,16 +1,16 @@
-import { Effect, Schema, Stream } from "effect"
+import { Effect, Schema, SchemaGetter, Stream } from "effect"
+import { Api } from "../api.js"
 import { classifyProviderFailure } from "../provider-error.js"
 import { Framing } from "../route/framing.js"
 import { MediaProtocol } from "../route/media-protocol.js"
-import { MediaRoute } from "../route/media.js"
-import { AIError, mergeJsonRecords, type MediaUsage } from "../schema/index.js"
+import { AIError, mergeJsonRecords, Usage } from "../schema/index.js"
 import {
   TranscriptionFinishEvent,
   TranscriptionModel,
   TranscriptionSegmentEvent,
   TranscriptionTextDeltaEvent,
   type TranscriptionEvent,
-  type TranscriptionRequestFor,
+  type TranscriptionRequest,
   type TranscriptionSegment,
 } from "../transcription.js"
 import { mediaTypeExtension } from "../utils/media-type.js"
@@ -41,7 +41,7 @@ export type OpenAITranscriptionOptions = {
   readonly temperature?: number
 } & Record<string, unknown>
 
-export type Request = TranscriptionRequestFor<OpenAITranscriptionOptions>
+export type Request = TranscriptionRequest<TranscriptionModel<OpenAITranscriptionOptions>>
 
 // ---------------------------------------------------------------------------
 // 3. Streaming event schema
@@ -54,7 +54,7 @@ const Segment = Schema.Struct({
   speaker: Schema.optional(Schema.String),
 })
 
-const Usage = Schema.Union([
+const NativeUsage = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("tokens"),
     input_tokens: Schema.optional(Schema.Number),
@@ -76,11 +76,19 @@ const transcriptFields = {
   words: Schema.optional(
     Schema.Array(Schema.Struct({ word: Schema.String, start: Schema.Number, end: Schema.Number })),
   ),
-  usage: Schema.optional(Usage),
+  usage: Schema.optional(NativeUsage),
 }
 
-/** OpenAI may add stream event types; frames outside `EVENT_TYPES` are ignored. */
-const EventType = Schema.Struct({ type: Schema.String })
+const EVENT_TYPES = new Set(["transcript.text.delta", "transcript.text.segment", "transcript.text.done", "error"])
+/** OpenAI may add stream event types; frames outside `EVENT_TYPES` are ignored, while a malformed known type still fails decoding. */
+const UnknownEvent = Schema.Struct({
+  type: Schema.String.check(Schema.makeFilter((type) => !EVENT_TYPES.has(type))),
+}).pipe(
+  Schema.decodeTo(Schema.Struct({ type: Schema.Literal("unknown"), rawType: Schema.String }), {
+    decode: SchemaGetter.transform((event) => ({ type: "unknown" as const, rawType: event.type })),
+    encode: SchemaGetter.forbidden(() => "Unknown OpenAI Transcription stream events are decode-only"),
+  }),
+)
 const Event = Schema.Union([
   Schema.Struct({ type: Schema.Literal("transcript.text.delta"), delta: Schema.String }),
   Schema.Struct({ type: Schema.Literal("transcript.text.segment"), ...Segment.fields }),
@@ -90,12 +98,11 @@ const Event = Schema.Union([
     message: Schema.optional(Schema.String),
     error: Schema.optional(Schema.Struct({ message: Schema.optional(Schema.String) })),
   }),
+  UnknownEvent,
 ])
-const EVENT_TYPES = new Set(["transcript.text.delta", "transcript.text.segment", "transcript.text.done", "error"])
 const Transcript = Schema.Struct(transcriptFields)
 type Transcript = Schema.Schema.Type<typeof Transcript>
 
-const decodeEventType = route.decodeFrame(EventType)
 const decodeEvent = route.decodeFrame(Event)
 const decodeTranscript = route.decodeFrame(Transcript)
 
@@ -211,8 +218,8 @@ const segment = (value: Schema.Schema.Type<typeof Segment>): TranscriptionSegmen
 })
 
 const onEvent = Effect.fnUntraced(function* (state: State, frame: string) {
-  if (!EVENT_TYPES.has((yield* decodeEventType(frame)).type)) return [state, []] as const
   const event = yield* decodeEvent(frame)
+  if (event.type === "unknown") return [state, []] as const
   if (event.type === "error")
     return yield* new AIError({
       reason: classifyProviderFailure({
@@ -222,7 +229,7 @@ const onEvent = Effect.fnUntraced(function* (state: State, frame: string) {
     })
   if (event.type === "transcript.text.done") return [{ ...state, transcript: event }, []] as const
   if (event.type === "transcript.text.delta")
-    return [state, event.delta.length === 0 ? [] : [TranscriptionTextDeltaEvent.make({ delta: event.delta })]] as const
+    return [state, event.delta.length === 0 ? [] : [TranscriptionTextDeltaEvent.make({ text: event.delta })]] as const
   const next = segment(event)
   state.segments.push(next)
   return [state, [TranscriptionSegmentEvent.make({ segment: next })]] as const
@@ -233,16 +240,17 @@ const step = (state: State, frame: Frame) =>
     ? onEvent(state, frame)
     : decodeTranscript(frame.document).pipe(Effect.map((transcript) => [{ ...state, transcript }, []] as const))
 
-const usage = (value: Transcript["usage"]): MediaUsage | undefined => {
+const usage = (value: Transcript["usage"]) => {
   if (value === undefined) return undefined
-  if (value.type === "duration") return { type: "seconds", seconds: value.seconds }
-  return {
-    type: "tokens",
-    input: value.input_tokens,
-    output: value.output_tokens,
-    total: value.total_tokens,
-    details: { openai: value },
-  }
+  if (value.type === "duration")
+    return new Usage({ audio: { input: { seconds: value.seconds } }, providerMetadata: { openai: value } })
+  return new Usage({
+    inputTokens: value.input_tokens,
+    outputTokens: value.output_tokens,
+    totalTokens: value.total_tokens,
+    audio: ProviderShared.tokenFlow(value.input_token_details?.audio_tokens, undefined),
+    providerMetadata: { openai: value },
+  })
 }
 
 const finish = (state: State) => {
@@ -277,13 +285,15 @@ export const protocol = MediaProtocol.stream<Request, TranscriptionEvent, Frame,
   finish,
 })
 
-export const model = (input: MediaRoute.ModelInput) =>
-  TranscriptionModel.fromRoute<OpenAITranscriptionOptions, Frame, State>(
-    { protocol, baseURL: DEFAULT_BASE_URL, path: PATH },
-    input,
-  )
+/** The API any host of this format binds with its own base URL and auth. */
+export const api = Api.http({
+  name: "openai-transcription",
+  kind: "transcription",
+  protocol,
+  path: PATH,
+})
 
 export const OpenAITranscription = {
   protocol,
-  model,
+  api,
 } as const

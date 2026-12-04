@@ -1,6 +1,5 @@
-import { EventStreamCodec } from "@smithy/eventstream-codec"
-import { fromUtf8, toUtf8 } from "@smithy/util-utf8"
-import { Effect, Stream } from "effect"
+import type { EventStreamCodec } from "@smithy/eventstream-codec"
+import { Effect, Schema, Stream } from "effect"
 import { Base64 } from "effect/encoding"
 import { AIError, AIErrorReason, InvalidProviderOutputError } from "../schema/index.js"
 import { Framing } from "../route/framing.js"
@@ -10,7 +9,6 @@ import { ProviderShared } from "./shared.js"
 // frame is `[length:4][headers-length:4][prelude-crc:4][headers][payload][crc:4]`.
 // We use `@smithy/eventstream-codec` to validate framing and CRCs, then
 // reconstruct the JSON wrapping by `:event-type` so the chunk schema can match.
-const eventCodec = new EventStreamCodec(toUtf8, fromUtf8)
 const utf8 = new TextDecoder()
 
 // Cursor-tracking buffer state. Bytes accumulate in `buffer`; `offset` is the
@@ -22,6 +20,9 @@ interface FrameBufferState {
 }
 
 const initialFrameBuffer: FrameBufferState = { buffer: new Uint8Array(0), offset: 0 }
+
+export const Frame = Schema.StructWithRest(Schema.Struct({ rawBody: Schema.String }), [ProviderShared.JsonObject])
+export type Frame = typeof Frame.Type
 
 type FrameInput = { readonly _tag: "Chunk"; readonly bytes: Uint8Array } | { readonly _tag: "End" }
 
@@ -38,7 +39,7 @@ const appendChunk = (state: FrameBufferState, chunk: Uint8Array): FrameBufferSta
   return { buffer: next, offset: 0 }
 }
 
-const consumeFrames = (route: string) => (state: FrameBufferState, input: FrameInput) =>
+const consumeFrames = (route: string, eventCodec: EventStreamCodec) => (state: FrameBufferState, input: FrameInput) =>
   Effect.gen(function* () {
     if (input._tag === "End") {
       const remaining = state.buffer.subarray(state.offset)
@@ -55,7 +56,7 @@ const consumeFrames = (route: string) => (state: FrameBufferState, input: FrameI
     }
 
     let cursor = appendChunk(state, input.bytes)
-    const out: object[] = []
+    const out: Frame[] = []
     while (cursor.buffer.length - cursor.offset >= 4) {
       const view = cursor.buffer.subarray(cursor.offset)
       const totalLength = new DataView(view.buffer, view.byteOffset, view.byteLength).getUint32(0, false)
@@ -100,7 +101,7 @@ const consumeFrames = (route: string) => (state: FrameBufferState, input: FrameI
       // before handing the object to the chunk schema. JSON decode goes
       // through the shared Schema-driven codec to satisfy the package rule
       // against ad-hoc `JSON.parse` calls.
-      const parsed = (yield* ProviderShared.parseJson(
+      const parsed = yield* ProviderShared.parseJson(
         route,
         payload,
         "Failed to parse Bedrock Converse event-stream payload",
@@ -111,12 +112,12 @@ const consumeFrames = (route: string) => (state: FrameBufferState, input: FrameI
               reason: AIErrorReason.make({ ...error.reason, message: error.message, cause: error.reason.cause, body }),
             }),
         ),
-      )) as Record<string, unknown>
-      delete parsed.p
+      )
+      if (!ProviderShared.isRecord(parsed))
+        return yield* ProviderShared.eventError(route, "Failed to parse Bedrock Converse event-stream payload", body)
+      const { p: _, ...event } = parsed
       out.push({
-        ...(messageType === "exception"
-          ? { exception: { type: eventType, details: parsed } }
-          : { [eventType]: parsed }),
+        ...(messageType === "exception" ? { exception: { type: eventType, details: event } } : { [eventType]: event }),
         rawBody: body,
       })
     }
@@ -129,15 +130,41 @@ const consumeFrames = (route: string) => (state: FrameBufferState, input: FrameI
  * under its `:event-type` header so the chunk schema can match the JSON
  * payload directly.
  */
-export const framing = (route: string): Framing.Definition<object> => ({
+export const framing = (route: string): Framing.Definition<Frame> => ({
   id: "aws-event-stream",
-  body: (frame) => ("rawBody" in frame && typeof frame.rawBody === "string" ? frame.rawBody : undefined),
+  body: (frame) => frame.rawBody,
+  raw: ({ rawBody: _, ...event }) => event,
   frame: (bytes) =>
-    bytes.pipe(
-      Stream.map((bytes): FrameInput => ({ _tag: "Chunk", bytes })),
-      Stream.concat(Stream.succeed(endOfStream)),
-      Stream.mapAccumEffect(() => initialFrameBuffer, consumeFrames(route)),
+    Stream.unwrap(
+      loadCodec(route).pipe(
+        Effect.map((eventCodec) =>
+          bytes.pipe(
+            Stream.map((bytes): FrameInput => ({ _tag: "Chunk", bytes })),
+            Stream.concat(Stream.succeed(endOfStream)),
+            Stream.mapAccumEffect(() => initialFrameBuffer, consumeFrames(route, eventCodec)),
+          ),
+        ),
+      ),
     ),
 })
+
+// Loaded with the first response, so importing a Bedrock provider does not load the AWS codec.
+const loadCodec = (route: string) =>
+  Effect.tryPromise({
+    try: async () => {
+      const [{ EventStreamCodec }, { fromUtf8, toUtf8 }] = await Promise.all([
+        import("@smithy/eventstream-codec"),
+        import("@smithy/util-utf8"),
+      ])
+      return new EventStreamCodec(toUtf8, fromUtf8)
+    },
+    catch: (error) =>
+      ProviderShared.eventError(
+        route,
+        `Failed to load the Bedrock Converse event-stream decoder: ${ProviderShared.errorText(error)}`,
+        undefined,
+        error,
+      ),
+  })
 
 export * as BedrockEventStream from "./bedrock-event-stream.js"

@@ -1,10 +1,10 @@
 import { Effect, Schema, Stream } from "effect"
-import { Generation, ProgressEvent, QueuedEvent, type AwaitOptions } from "./generation.js"
+import { ProgressEvent, type AwaitOptions, type Job, type Status } from "./generation.js"
 import { Media } from "./media.js"
-import { MediaModel, composeRoute, tryRequest } from "./media-model.js"
+import { MediaModel, composeQueuedRoute, tryRequest } from "./media-model.js"
 import { MediaRoute } from "./route/media.js"
-import { AIError, HttpOptions, MediaUsage, ProviderMetadata, type OpenString } from "./schema/index.js"
-import { VideoClient, Service } from "./video-client.js"
+import { AIError, ProviderMetadata, ProviderOptions, Usage, type OpenString, type BaseRequest } from "./schema/index.js"
+import { AI } from "./ai.js"
 
 // ---------------------------------------------------------------------------
 // Model
@@ -12,33 +12,23 @@ import { VideoClient, Service } from "./video-client.js"
 
 export type VideoOptions = MediaModel.Options
 
-export type VideoRoute = MediaRoute.AnyRoute<VideoRequestFor, VideoEvent, VideoResponse>
+/** Video generation is always a queued job: submit, then read its status and result by the provider's job ID. */
+export type VideoRoute = MediaRoute.QueuedRoute<VideoRequest, VideoResponse>
 
 export class VideoModel<Options extends VideoOptions = VideoOptions> extends MediaModel<VideoRoute, Options> {
   declare protected readonly _VideoModel: void
 
-  /** The number of type arguments selects the kind: `<Options>`, `<Options, Frame, State>`, or `<Options, Token>`. */
+  /** A video route's token is the provider's job ID, so `VideoJob.id` is exactly what `status` and `result` take. */
   static fromRoute<Options extends VideoOptions>(
-    route: MediaModel.InlineRouteInput<VideoRequestFor<Options>, VideoResponse>,
-    input: MediaRoute.ModelInput,
-  ): VideoModel<Options>
-  static fromRoute<Options extends VideoOptions, Frame, State>(
-    route: MediaModel.StreamRouteInput<VideoRequestFor<Options>, VideoEvent, Frame, State>,
-    input: MediaRoute.ModelInput,
-  ): VideoModel<Options>
-  static fromRoute<Options extends VideoOptions, Token>(
-    route: MediaModel.QueuedRouteInput<VideoRequestFor<Options>, VideoResponse, Token>,
-    input: MediaRoute.ModelInput,
-  ): VideoModel<Options>
-  static fromRoute<Options extends VideoOptions, Frame, State, Token>(
-    route: MediaModel.AnyRouteInput<VideoRequestFor<Options>, VideoEvent, VideoResponse, Frame, State, Token>,
+    route: MediaModel.QueuedRouteInput<VideoRequest<VideoModel<Options>>, VideoResponse, string>,
     input: MediaRoute.ModelInput,
   ) {
     return new VideoModel<Options>({
       id: input.id,
       provider: route.protocol.provider,
-      http: input.http,
-      route: composeRoute(route, input, collectResponse) as VideoRoute,
+      transport: input.transport,
+      providerOptions: input.providerOptions,
+      route: composeQueuedRoute(route, input) as VideoRoute,
     })
   }
 }
@@ -51,74 +41,66 @@ export const VideoModelSchema = Schema.declare((value): value is VideoModel => v
 // Request
 // ---------------------------------------------------------------------------
 
-export type VideoAspectRatio = Media.AspectRatio
-export const VideoAspectRatio = Media.AspectRatio
+/** A `width:height` ratio, or `auto` to follow the input image. */
+export type VideoAspectRatio = Media.AspectRatio | "auto"
+export const VideoAspectRatio = Schema.Union([Media.AspectRatio, Schema.Literal("auto")])
 
+/** Common output resolutions; protocols convert them to their provider's spelling and pass other values through. */
 export type VideoResolution = OpenString<"480p" | "720p" | "1080p" | "4k">
 
-/** Pinned frames. Routes that accept only a first frame fail typed when `last` is present. */
-export const VideoFrames = Schema.Struct({
-  first: Schema.optional(Media.AssetSchema),
-  last: Schema.optional(Media.AssetSchema),
-}).annotate({ identifier: "Video.Frames" })
-export type VideoFrames = Schema.Schema.Type<typeof VideoFrames>
-
-export class VideoRequest extends Schema.Class<VideoRequest>("Video.Request")({
+const VideoRequestSchema = Schema.Struct({
   model: VideoModelSchema,
   prompt: Schema.String,
-  frames: Schema.optional(VideoFrames),
-  /** Style or subject references that guide the output without pinning a frame. */
+  /** Image the video starts on exactly. */
+  start: Schema.optional(Media.ImageAssetSchema),
+  /** Image the video ends on exactly. */
+  end: Schema.optional(Media.ImageAssetSchema),
+  /** Images, videos or audio that guide the subject or style without pinning a frame. */
   references: Schema.optional(Schema.Array(Media.AssetSchema)),
-  /** Source video for edit or extension routes. */
-  video: Schema.optional(Media.AssetSchema),
-  durationSeconds: Schema.optional(Schema.Number),
-  aspectRatio: Schema.optional(VideoAspectRatio),
+  /** Output length in seconds, such as `8` or `2.5`. */
+  duration: Schema.optional(Schema.Finite.check(Schema.isGreaterThan(0))),
+  aspect: Schema.optional(VideoAspectRatio),
   resolution: Schema.optional(Schema.String),
-  /** Whether to generate an audio track; routes whose audio is always on fail typed on `false`. */
-  audio: Schema.optional(Schema.Boolean),
-  n: Schema.optional(Schema.Int),
-  seed: Schema.optional(Schema.Number),
-  negativePrompt: Schema.optional(Schema.String),
-  providerOptions: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
-  http: Schema.optional(HttpOptions),
-}) {
-  declare protected readonly _VideoRequest: void
-}
+  /** Whether the video has a generated soundtrack; unset leaves the model's default. */
+  sound: Schema.optional(Schema.Boolean),
+  providerOptions: Schema.optional(ProviderOptions),
+})
 
-export type VideoRequestFor<Options extends VideoOptions = VideoOptions> = Omit<
-  VideoRequest,
-  "model" | "providerOptions"
-> & {
-  readonly model: VideoModel<Options>
-  readonly providerOptions?: Options
-}
+/** A normalized video request, the plain object `ai.video.request(...)` returns. */
+export type VideoRequest<Model extends VideoModel = VideoModel> = Omit<
+  typeof VideoRequestSchema.Type,
+  "model" | "providerOptions" | "resolution"
+> &
+  BaseRequest<Model, VideoModelOptions<Model>> & { readonly resolution?: VideoResolution }
 
 export type VideoModelOptions<Model> = Model extends VideoModel<infer Options> ? Options : never
 
+/** Input accepted by `ai.video.request`, `generate`, `stream` and `start`; a `VideoRequest` is also a valid input. */
 export type VideoRequestInput<Model extends VideoModel = VideoModel> = Omit<
-  ConstructorParameters<typeof VideoRequest>[0],
-  "model" | "providerOptions" | "http" | "resolution"
+  VideoRequest<Model>,
+  "start" | "end" | "references" | "providerOptions"
 > & {
-  readonly model: Model
-  readonly resolution?: VideoResolution
+  /** An image: `Media.image(...)`, or a URL, data URL, base64 string or bytes, which must not be a known non-image. */
+  readonly start?: Media.ImageAsset | Media.Data
+  readonly end?: Media.ImageAsset | Media.Data
+  readonly references?: ReadonlyArray<Media.Input>
   readonly providerOptions?: NoInfer<VideoModelOptions<Model>>
-  readonly http?: HttpOptions.Input
 }
 
 // ---------------------------------------------------------------------------
-// Response and events
+// Job, status, response and events
 // ---------------------------------------------------------------------------
+
+/** A submitted generation. Store `id` with the model to read the job later, from any process. */
+export type VideoJob = Job
+
+export type VideoStatus = Status
 
 export class VideoResponse extends Schema.Class<VideoResponse>("Video.Response")({
   videos: Schema.Array(Media.AssetSchema),
-  usage: Schema.optional(MediaUsage),
-  notices: Schema.optional(Schema.Array(Media.Notice)),
+  usage: Schema.optional(Usage),
   providerMetadata: Schema.optional(ProviderMetadata),
-}) {
-  get video() {
-    return this.videos[0]
-  }
-}
+}) {}
 
 export const VideoOutputEvent = Schema.Struct({
   type: Schema.tag("video"),
@@ -128,87 +110,86 @@ export const VideoOutputEvent = Schema.Struct({
 
 export const VideoFinishEvent = Schema.Struct({
   type: Schema.tag("finish"),
-  usage: Schema.optional(MediaUsage),
-  notices: Schema.optional(Schema.Array(Media.Notice)),
+  usage: Schema.optional(Usage),
   providerMetadata: Schema.optional(ProviderMetadata),
 }).annotate({ identifier: "Video.Event.Finish" })
 
-const videoEventTagged = Schema.Union([QueuedEvent, ProgressEvent, VideoOutputEvent, VideoFinishEvent]).pipe(
+export const VideoEvent = Schema.Union([ProgressEvent, VideoOutputEvent, VideoFinishEvent]).pipe(
   Schema.toTaggedUnion("type"),
 )
-export const VideoEvent = Object.assign(videoEventTagged, {
-  is: {
-    generationQueued: videoEventTagged.guards["generation-queued"],
-    generationProgress: videoEventTagged.guards["generation-progress"],
-    video: videoEventTagged.guards.video,
-    finish: videoEventTagged.guards.finish,
-  },
-})
-export type VideoEvent = Schema.Schema.Type<typeof videoEventTagged>
+export type VideoEvent = Schema.Schema.Type<typeof VideoEvent>
 
-const collectResponse = (events: ReadonlyArray<VideoEvent>): Effect.Effect<VideoResponse> => {
-  const finish = events.find(VideoEvent.is.finish)
-  // A streaming video protocol's `finish` emits the terminal event or fails, so a completed stream always has one.
-  if (finish === undefined) return Effect.die(new Error("The video stream completed without a finish event"))
-  return Effect.succeed(
-    new VideoResponse({
-      videos: events.filter(VideoEvent.is.video).map((event) => event.video),
-      usage: finish.usage,
-      notices: finish.notices,
-      providerMetadata: finish.providerMetadata,
-    }),
+// ---------------------------------------------------------------------------
+// Call API
+// ---------------------------------------------------------------------------
+
+/** Normalize video request input into a plain `VideoRequest`. */
+export const request = <const Model extends VideoModel>(input: VideoRequestInput<Model>): VideoRequest<Model> => ({
+  ...input,
+  start: input.start === undefined ? undefined : Media.image(input.start),
+  end: input.end === undefined ? undefined : Media.image(input.end),
+  references: input.references?.map((reference) => Media.make(reference)),
+})
+
+const validate = Schema.decodeUnknownSync(VideoRequestSchema)
+
+const requestEffect = (input: VideoRequestInput) =>
+  tryRequest(() => {
+    const normalized = request(input)
+    validate(normalized)
+    return normalized
+  })
+
+/** Submit a generation, poll it until it finishes, and return the videos. */
+export function generate<const Model extends VideoModel>(
+  input: VideoRequestInput<Model>,
+  options?: AwaitOptions,
+): Effect.Effect<VideoResponse, AIError, AI.Service>
+export function generate(input: VideoRequestInput, options?: AwaitOptions) {
+  return requestEffect(input).pipe(
+    Effect.flatMap((request) => AI.Service.use((ai) => ai.video.generate(request, options))),
   )
 }
 
-// ---------------------------------------------------------------------------
-// Request-shaped call API
-// ---------------------------------------------------------------------------
-
-export function request<const Model extends VideoModel>(
-  input: VideoRequestInput<Model>,
-): VideoRequestFor<VideoModelOptions<Model>>
-export function request(input: VideoRequest): VideoRequest
-export function request(input: VideoRequest | VideoRequestInput) {
-  if (input instanceof VideoRequest) return input
-  return new VideoRequest({
-    ...input,
-    http: HttpOptions.make(input.http),
-  })
-}
-
-const requestEffect = (input: VideoRequest | VideoRequestInput) => tryRequest(() => request(input))
-
-export function start<const Model extends VideoModel>(
-  input: VideoRequest | VideoRequestInput<Model>,
-): Effect.Effect<Generation<VideoResponse>, AIError, Service>
-export function start(input: VideoRequest | VideoRequestInput) {
-  return requestEffect(input).pipe(Effect.flatMap((request) => VideoClient.start(request)))
-}
-
-export function generate<const Model extends VideoModel>(
-  input: VideoRequest | VideoRequestInput<Model>,
-  options?: AwaitOptions,
-): Effect.Effect<VideoResponse, AIError, Service>
-export function generate(input: VideoRequest | VideoRequestInput, options?: AwaitOptions) {
-  return requestEffect(input).pipe(Effect.flatMap((request) => VideoClient.generate(request, options)))
-}
-
-/** Rebuild a generation handle from a persisted `Generation.token`, refreshing its status once. */
-export const resume = (model: VideoModel, token: unknown): Effect.Effect<Generation<VideoResponse>, AIError, Service> =>
-  VideoClient.resume(model, token)
-
+/** Submit a generation and stream its progress, then each video and `finish`. */
 export function stream<const Model extends VideoModel>(
-  input: VideoRequest | VideoRequestInput<Model>,
+  input: VideoRequestInput<Model>,
   options?: AwaitOptions,
-): Stream.Stream<VideoEvent, AIError, Service>
-export function stream(input: VideoRequest | VideoRequestInput, options?: AwaitOptions) {
-  return Stream.unwrap(requestEffect(input).pipe(Effect.map((request) => VideoClient.stream(request, options))))
+): Stream.Stream<VideoEvent, AIError, AI.Service>
+export function stream(input: VideoRequestInput, options?: AwaitOptions) {
+  return Stream.unwrap(
+    requestEffect(input).pipe(
+      Effect.flatMap((request) => AI.Service.useSync((ai) => ai.video.stream(request, options))),
+    ),
+  )
 }
+
+/** Submit a generation and return at once; nothing polls. */
+export function start<const Model extends VideoModel>(
+  input: VideoRequestInput<Model>,
+): Effect.Effect<VideoJob, AIError, AI.Service>
+export function start(input: VideoRequestInput) {
+  return requestEffect(input).pipe(Effect.flatMap((request) => AI.Service.use((ai) => ai.video.start(request))))
+}
+
+/** One status read for a job ID. */
+export const status = (model: VideoModel, id: string): Effect.Effect<VideoStatus, AIError, AI.Service> =>
+  AI.Service.use((ai) => ai.video.status(model, id))
+
+/** The finished videos; fails while the job is still running, or with the provider's reason when it failed. */
+export const result = (model: VideoModel, id: string): Effect.Effect<VideoResponse, AIError, AI.Service> =>
+  AI.Service.use((ai) => ai.video.result(model, id))
+
+/** Ask the provider to stop the job; fails with `UnsupportedOperation` when the provider has no cancel call. */
+export const cancel = (model: VideoModel, id: string): Effect.Effect<void, AIError, AI.Service> =>
+  AI.Service.use((ai) => ai.video.cancel(model, id))
 
 export const Video = {
   request,
-  start,
   generate,
-  resume,
   stream,
+  start,
+  status,
+  result,
+  cancel,
 } as const

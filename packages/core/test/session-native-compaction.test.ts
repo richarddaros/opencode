@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test"
-import { LLMClient, LanguageModel, Message, ToolDefinition } from "@opencode/ai"
-import { OpenAI } from "@opencode/ai/providers"
+import { AI, LanguageModel, ToolDefinition, TextPart } from "@opencode/ai/effect"
+import { Api } from "@opencode/ai/internal"
+import { openai } from "@opencode/ai/providers"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
-import { llmClient } from "@opencode/core/effect/app-node-platform"
+import { aiClient } from "@opencode/core/effect/app-node-platform"
 import { Instructions } from "@opencode/core/instructions/index"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Location } from "@opencode/core/location"
@@ -20,13 +21,15 @@ import { InstructionState } from "@opencode/core/session/instruction-state"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionModelRequest } from "@opencode/core/session/model-request"
 import { SessionProjector } from "@opencode/core/session/projector"
-import { SessionProviderContext } from "@opencode/core/session/provider-context"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { SessionStore } from "@opencode/core/session/store"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { DateTime, Deferred, Effect, Fiber, Schema } from "effect"
 import { testEffect } from "./lib/effect"
+
+const decode = (checkpoint: { readonly native: { readonly messages: unknown } }) =>
+  Schema.decodeUnknownSync(SessionHistory.NativeWindow)(checkpoint.native.messages)
 
 const it = testEffect(
   AppNodeBuilder.build(
@@ -39,7 +42,7 @@ const it = testEffect(
       SessionCompaction.node,
       SessionModelRequest.node,
       PluginHooks.node,
-      llmClient,
+      aiClient,
     ]),
     [
       Bus.node.replace(Bus.configured({ persist: true })),
@@ -137,20 +140,15 @@ const setup = Effect.fnUntraced(function* (options: { endpoint?: boolean } = {})
         void server.stop(true)
       }),
   )
-  const native = OpenAI.configure({ apiKey: "fixture", baseURL: server.url.toString() }).responses("gpt-5.4-mini")
-  const model = SessionRunnerModel.resolved(
-    endpoint
-      ? LanguageModel.update(native, {
-          route: native.route.with({ compact: { endpoint: native.route.compact.endpoint } }),
-        })
-      : native,
-    {
-      capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
-      cost: [],
-      limit: { context: 200_000, output: 32_000 },
-      compaction: { type: "native" },
-    },
-  )
+  const native = openai({ apiKey: "fixture", baseURL: server.url.toString() }).model("gpt-5.4-mini")
+  const record = Api.record(native.api)
+  const endpointOnly: Api.Language = { ...record, compact: { endpoint: record.compact.endpoint } }
+  const model = SessionRunnerModel.resolved(endpoint ? LanguageModel.update(native, { api: endpointOnly }) : native, {
+    capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
+    cost: [],
+    limit: { context: 200_000, output: 32_000 },
+    compaction: { type: "native" },
+  })
   const sessionID = SessionSchema.ID.create()
   yield* db
     .insert(ProjectTable)
@@ -190,12 +188,7 @@ const setup = Effect.fnUntraced(function* (options: { endpoint?: boolean } = {})
     yield* bus.publish(SessionEvent.InboxDelivered, { sessionID, inboxID: id })
   })
   const load = Effect.gen(function* () {
-    const history = yield* SessionHistory.preview(
-      db,
-      sessionID,
-      instructions,
-      SessionProviderContext.provenance(model) ?? "local",
-    )
+    const history = yield* SessionHistory.preview(db, sessionID, instructions, model.ref)
     return {
       session,
       model,
@@ -213,19 +206,18 @@ const setup = Effect.fnUntraced(function* (options: { endpoint?: boolean } = {})
   // Opens the compaction's message as the runner does when it delivers `/compact`.
   const compact = Effect.gen(function* () {
     const inputID = SessionMessage.ID.create()
-    yield* bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", recent: "", inputID })
+    yield* bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID })
     return yield* compaction.compact({ reason: "manual", context: yield* load, inputID })
   })
   const checkpoint = Effect.gen(function* () {
     const messages = (yield* load).messages
     const last = messages.findLast((message) => message.type === "compaction" && message.status === "completed")
-    if (last?.type !== "compaction" || last.status !== "completed" || !last.providerContext)
-      return yield* Effect.die("Missing native checkpoint")
+    if (!last || !SessionHistory.isNativeCompaction(last)) return yield* Effect.die("Missing native checkpoint")
     expect(last.summary).toBe("")
-    expect(last.recent).toBe("")
+    expect(last.metadata?.recent).toBeUndefined()
     // Provider compaction has no summary, so the request usage is the only visible cost of the operation.
     expect(last.tokens).toMatchObject({ input: 20, output: 4 })
-    return last.providerContext
+    return last
   })
   return {
     compact,
@@ -258,8 +250,8 @@ it.live(
       yield* fixture.prompt("Synthetic context, not a user request", true)
       expect(yield* fixture.compact).toEqual({ status: "completed" })
       const first = yield* fixture.checkpoint
-      expect(SessionProviderContext.decode(first).map((message) => message.role)).toEqual(["user", "assistant"])
-      expect(JSON.stringify(first.messages)).not.toContain("Synthetic context")
+      expect(decode(first).map((message) => message.role)).toEqual(["user", "assistant"])
+      expect(JSON.stringify(first.native.messages)).not.toContain("Synthetic context")
       expect(fixture.bodies[0]).toMatchObject({
         input: expect.arrayContaining([{ type: "compaction_trigger" }]),
         tools: [expect.objectContaining({ name: "read" })],
@@ -276,7 +268,7 @@ it.live(
         tools: context.tools,
         ...SessionModelRequest.baseTranscript({ ...context, agent: context.agent.info }),
       })
-      const client = yield* LLMClient.Service
+      const client = yield* AI.Service
       yield* client.generate(prepared.request, prepared.options)
       expect(JSON.stringify(fixture.bodies[1])).toContain("encrypted_1")
       expect(JSON.stringify(fixture.bodies[1])).toContain("Current instructions")
@@ -284,11 +276,11 @@ it.live(
       expect(yield* fixture.compact).toEqual({ status: "completed" })
       const second = yield* fixture.checkpoint
       expect(
-        SessionProviderContext.decode(second)
+        decode(second)
           .filter((message) => message.role === "user")
           .map((message) => message.content),
-      ).toEqual([[Message.text("First real user request")], [Message.text("Second real user request")]])
-      expect(JSON.stringify(second.messages)).not.toContain("encrypted_1")
+      ).toEqual([[TextPart.make("First real user request")], [TextPart.make("Second real user request")]])
+      expect(JSON.stringify(second.native.messages)).not.toContain("encrypted_1")
       expect(yield* fixture.store.get(fixture.sessionID)).toMatchObject({ tokens: { input: 40, output: 8 } })
       // Nothing new since the checkpoint is not compactable, exactly like a fresh local summary.
       expect(yield* fixture.compact).toMatchObject({ status: "failed", error: { type: "compaction.unavailable" } })
@@ -324,9 +316,7 @@ it.live(
           decision: { retry: true, delay: 0 },
         },
       ])
-      expect(
-        SessionProviderContext.decode(yield* fixture.checkpoint).filter((message) => message.role === "user"),
-      ).toHaveLength(3)
+      expect(decode(yield* fixture.checkpoint).filter((message) => message.role === "user")).toHaveLength(3)
     }),
   15000,
 )
@@ -338,8 +328,8 @@ it.live("manual and automatic endpoint compaction keep the provider replacement 
     expect(yield* fixture.compact).toEqual({ status: "completed" })
     yield* fixture.prompt("Later user")
     expect(yield* fixture.overflow).toEqual({ status: "completed" })
-    const replacement = SessionProviderContext.decode(yield* fixture.checkpoint)
-    expect(replacement[0]?.content).toEqual([Message.text("endpoint retained")])
+    const replacement = decode(yield* fixture.checkpoint)
+    expect(replacement[0]?.content).toEqual([TextPart.make("endpoint retained")])
     expect(JSON.stringify(replacement)).not.toContain("Original user")
     expect(fixture.state.calls).toBe(2)
     expect(fixture.headers[0]?.get("x-http-hook")).toBe("compaction")
@@ -388,7 +378,7 @@ it.live("compaction hooks supply the summary instead of provider compaction", ()
       Effect.sync(() => {
         event.result = {
           summary: "## Objective\n- hooked summary",
-          providerState: { responseId: "plugin" },
+          native: { responseId: "plugin" },
           metadata: { plugin: "custom" },
           tokens: { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } },
         }
@@ -400,33 +390,15 @@ it.live("compaction hooks supply the summary instead of provider compaction", ()
       type: "compaction",
       status: "completed",
       summary: "## Objective\n- hooked summary",
-      recent: "",
-      providerState: { responseId: "plugin" },
+      native: { responseId: "plugin" },
       metadata: { plugin: "custom" },
       tokens: { input: 10, output: 5 },
     })
   }),
 )
 
-it.live("rejects request-hook route rewrites before provider compaction", () =>
-  Effect.gen(function* () {
-    const fixture = yield* setup()
-    yield* fixture.prompt("Original user")
-    yield* fixture.hooks.register("session", "model.request", (event) =>
-      Effect.sync(() => {
-        event.baseURL = "https://another.example/v1"
-      }),
-    )
-    expect(yield* fixture.compact).toMatchObject({
-      status: "failed",
-      error: { type: "provider.unsupported-operation" },
-    })
-    expect(fixture.state.calls).toBe(0)
-  }),
-)
-
 test("retained user budget counts attachments and drops whole oldest messages", () => {
-  const model = SessionRunnerModel.resolved(OpenAI.responses("gpt-5.4-mini"), {
+  const model = SessionRunnerModel.resolved(openai().model("gpt-5.4-mini"), {
     capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
     cost: [],
     limit: { context: 200_000, output: 32_000 },

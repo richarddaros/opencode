@@ -46,10 +46,10 @@ function setup(sessionID: Session.ID, rules: Permission.Ruleset = [{ action: "*"
         id: sessionID,
         project_id: Project.ID.global,
         slug: "test-slug",
-        directory: "/project",
+        directory: AbsolutePath.make("/project"),
         title: "Test Session",
         version: "1.0",
-        agent: "test",
+        agent: Agent.ID.make("test"),
       })
       .onConflictDoNothing()
       .run()

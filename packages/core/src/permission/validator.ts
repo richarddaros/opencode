@@ -1,10 +1,10 @@
 export * as PermissionValidator from "./validator.js"
 
-import { LLMClient, Message, SystemPart } from "@opencode/ai"
+import { AI, ai, Message, SystemPart } from "@opencode/ai/effect"
 import { Cause, Context, Deferred, Effect, Exit, Layer, Option } from "effect"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Agent } from "../agent.js"
-import { llmClient } from "../effect/app-node-platform.js"
+import { aiClient } from "../effect/app-node-platform.js"
 import { Model } from "../model.js"
 import { ModelResolver } from "../model-resolver.js"
 import { Permission } from "../permission.js"
@@ -65,7 +65,7 @@ const make = (options?: Options) =>
       const sessions = yield* SessionStore.Service
       const context = yield* SessionContext.Service
       const decisions = yield* PermissionDecisionsStore.Service
-      const llm = yield* LLMClient.Service
+      const llm = yield* AI.Service
 
       // Strict FIFO per session: parallel tool calls validate one at a time
       const tails = new Map<string, Effect.Effect<void>>()
@@ -158,7 +158,7 @@ const make = (options?: Options) =>
           return { verdict: "fallback" as const, reason: "command-validator agent missing", model: "unknown" }
         }
 
-        const sessionModel = yield* context.resolveModel(session).pipe(recover)
+        const sessionModel = yield* context.resolveModel(session, { kind: "generate", agent: ag.id }).pipe(recover)
         const selectedModel = yield* resolveValidatorModel(ag, sessionModel)
         if (!selectedModel) {
           yield* audit(input, "fallback", "unknown", Date.now() - started, "model resolution failed")
@@ -214,7 +214,7 @@ const make = (options?: Options) =>
           return { verdict: "fallback" as const, reason, model: modelName }
         }
 
-        const parsed = parseVerdict(attempted.value.text)
+        const parsed = parseVerdict(Message.text(attempted.value.message))
         if (!parsed) {
           yield* audit(input, "fallback", modelName, Date.now() - started, "invalid", prompt.text)
           return { verdict: "fallback" as const, reason: "invalid", model: modelName }
@@ -258,17 +258,19 @@ const make = (options?: Options) =>
           "(health probe)",
         )
         const attempted = yield* llm
-          .generate({
-            model: selectedModel.model,
-            tools: [],
-            system: ag.system ? [SystemPart.make(ag.system)] : [],
-            messages: [Message.user(testPrompt.text)],
-          })
+          .generate(
+            ai.request({
+              model: selectedModel.model,
+              tools: [],
+              system: ag.system ? [SystemPart.make(ag.system)] : [],
+              messages: [Message.user(testPrompt.text)],
+            }),
+          )
           .pipe(Effect.timeout(healthTimeout), Effect.exit)
 
         const value: Health = Exit.isFailure(attempted)
           ? { ok: false, model: modelName, reason: "call failed" }
-          : parseVerdict(attempted.value.text)
+          : parseVerdict(Message.text(attempted.value.message))
             ? { ok: true, model: modelName }
             : { ok: false, model: modelName, reason: "unparseable verdict" }
 
@@ -315,7 +317,7 @@ export const node = makeLocationNode({
     SessionStore.node,
     SessionContext.node,
     PermissionDecisionsStore.node,
-    llmClient,
+    aiClient,
   ],
 })
 
@@ -331,6 +333,6 @@ export const nodeWith = (options: Options) =>
       SessionStore.node,
       SessionContext.node,
       PermissionDecisionsStore.node,
-      llmClient,
+      aiClient,
     ],
   })

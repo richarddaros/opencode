@@ -1,12 +1,12 @@
-import { LLM } from "../../src/index.js"
-import { GoogleVertexMessages } from "../../src/providers.js"
+import { ai } from "../../src/effect.js"
+import { model } from "../../src/providers/google-vertex/messages.js"
 
-const model = GoogleVertexMessages.configure({ accessToken: "test", project: "project" }).model("claude")
+const vertex = model("claude", { accessToken: "test", project: "project" })
 
-LLM.request({ model, prompt: "Hello", providerOptions: { effort: "medium" } })
+ai.request({ model: vertex, prompt: "Hello", providerOptions: { effort: "medium" } })
 
-LLM.request({
-  model,
+ai.request({
+  model: vertex,
   prompt: "Hello",
   // @ts-expect-error Vertex Anthropic effort must be a string.
   providerOptions: { effort: false },

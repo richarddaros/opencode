@@ -1,61 +1,35 @@
-import { ProviderID, type ModelID } from "../schema/index.js"
 import { OpenAICompatibleChat } from "../protocols/openai-compatible-chat.js"
-import type { RouteDefaultsInput } from "../route/client.js"
-import { AuthOptions, type ProviderAuthOption } from "../route/auth-options.js"
-import type { ProviderPackage } from "../provider-package.js"
+import { OpenAIEmbeddings, type OptionsInput as OpenAIEmbeddingOptions } from "../protocols/openai-embeddings.js"
+import { OpenAIImages } from "../protocols/openai-images.js"
+import { SystemOne } from "../protocols/system-one.js"
+import { Provider } from "../provider.js"
 import type { OpenAIProviderOptionsInput } from "./openai-options.js"
 
-export const id = ProviderID.make("openai-compatible")
+/** A host that serves the OpenAI API at `baseURL`. */
+export const openaiCompatible = ({
+  provider,
+  ...settings
+}: Provider.Settings<OpenAIProviderOptionsInput> & {
+  readonly baseURL: string
+  /** The provider models report and `providerMetadata` is keyed by. */
+  readonly provider?: string
+}) =>
+  Provider.make({
+    id: provider ?? "openai-compatible",
+    name: "OpenAI-compatible",
+    requireBaseURL: true,
+    auth: Provider.apiKey([]),
+    apis: {
+      language: OpenAICompatibleChat.api.with<OpenAIProviderOptionsInput>({}),
+      image: OpenAIImages.api,
+      embedding: OpenAIEmbeddings.api.with<OpenAIEmbeddingOptions>({}),
+      // Compatible hosts follow llama.cpp's System One API, which takes inline media in root `images` (alias of `files`).
+      decision: SystemOne.api.with({ compatibility: { mediaInput: "root" } }),
+    },
+  })(settings)
 
-type GenericModelOptions = Omit<RouteDefaultsInput, "providerOptions"> &
-  ProviderAuthOption<"optional"> & {
-    readonly provider?: string
-    readonly baseURL: string
-    readonly providerOptions?: OpenAIProviderOptionsInput
-  }
+export type Settings = Provider.SettingsOf<typeof openaiCompatible>
 
-export type Settings = ProviderPackage.Settings &
-  OpenAIProviderOptionsInput & {
-    readonly apiKey?: string
-    readonly baseURL: string
-    readonly provider?: string
-  }
-
-export const routes = [OpenAICompatibleChat.route]
-
-export const configure = (input: GenericModelOptions) => {
-  const provider = input.provider ?? "openai-compatible"
-  const { provider: _, baseURL, apiKey: _apiKey, auth: _auth, ...rest } = input
-  const route = OpenAICompatibleChat.route.with({
-    ...rest,
-    provider,
-    endpoint: { baseURL },
-    auth: AuthOptions.bearer(input, []),
-  })
-  return {
-    id: ProviderID.make(provider),
-    model: (modelID: string | ModelID) =>
-      route.model<OpenAIProviderOptionsInput>({ id: modelID, provider: ProviderID.make(provider) }),
-    configure,
-  }
-}
-
-export const provider = {
-  id,
-  configure,
-}
-
-export const model: ProviderPackage.Definition<Settings, OpenAIProviderOptionsInput>["model"] = (
-  modelID,
-  { apiKey, baseURL, body, headers, provider, ...providerOptions },
-) =>
-  configure({
-    apiKey,
-    baseURL,
-    headers,
-    http: body === undefined ? undefined : { body },
-    provider,
-    providerOptions,
-  }).model(modelID)
+export const model = Provider.entrypoint(openaiCompatible)
 
 export * as OpenAICompatible from "./openai-compatible.js"

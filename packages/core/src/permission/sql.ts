@@ -4,7 +4,7 @@ import { Timestamps } from "../database/schema.sql.js"
 import { ProjectTable } from "../project/sql.js"
 import { SessionTable } from "../session/sql.js"
 import type { Session } from "@opencode/schema/session"
-import type { PermissionSaved } from "./saved.js"
+import type { PermissionSaved } from "@opencode/schema/permission-saved"
 
 export const PermissionTable = sqliteTable(
   "permission",
