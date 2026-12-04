@@ -371,8 +371,8 @@ const layer = Layer.effect(
             if (result.effect === "deny") return yield* blocked(input, result)
             if (result.effect === "allow") return
 
-            if (validator) {
-              const outcome = yield* validator(input).pipe(
+            if (validator && !result.required) {
+              const outcome = yield* restore(validator(input)).pipe(
                 Effect.catch((error) => {
                   if (error instanceof CorrectedError) return Effect.fail(error)
                   return Effect.succeed(undefined)

@@ -27,6 +27,10 @@ import { useLocation } from "../context/location"
 import { tint } from "../theme/color"
 
 let lastOpenedSessionID: string | undefined
+
+export function resetLastOpenedSessionID() {
+  lastOpenedSessionID = undefined
+}
 const SESSION_DIRECTORY_COLLATOR = new Intl.Collator("en", { numeric: true, sensitivity: "base" })
 
 export function compareSessionDirectories(a: string, b: string) {
@@ -316,7 +320,7 @@ export function DialogSessionList() {
       scrollbarVisible={true}
       preserveSelection={true}
       skipFilter={true}
-      current={initialFocus()}
+      current={currentSessionID()}
       focusTarget={initialFocus()}
       onFilter={(query) => {
         setFilter(query)

@@ -35,6 +35,23 @@ test("down past the newest entry restores the draft text and shell mode", async 
   await setup.waitForFrame((frame) => frame.includes("Shell"))
 })
 
+test("returning to a non-empty draft clears the history badge", async () => {
+  await using state = await tmpdir()
+  await using setup = await composerWithHistory(state.path)
+  const editor = setup.renderer.currentFocusedEditor!
+
+  await setup.mockInput.typeText("rascunho atual")
+  setup.mockInput.pressKey("HOME")
+  setup.mockInput.pressArrow("up")
+  expect(editor.plainText).toBe("previous")
+  await setup.waitForFrame((frame) => frame.includes("previous") && frame.includes("↑ history"))
+
+  setup.mockInput.pressKey("END")
+  setup.mockInput.pressArrow("down")
+  expect(editor.plainText).toBe("rascunho atual")
+  await setup.waitForFrame((frame) => frame.includes("rascunho atual") && !frame.includes("↑ history"))
+})
+
 test("clearing a recalled entry drops the draft so down stays empty", async () => {
   await using state = await tmpdir()
   await using setup = await composerWithHistory(state.path)

@@ -268,6 +268,9 @@ export function usePromptHistory(currentDraft = emptyPrompt) {
       draft = undefined
       return restored
     },
+    browsing() {
+      return index !== 0
+    },
     reset,
     append(item: PromptInfo) {
       reset()

@@ -1,9 +1,13 @@
 /** @jsxImportSource @opentui/solid */
 import { InputRenderable } from "@opentui/core"
-import { expect, test } from "bun:test"
+import { beforeEach, expect, test } from "bun:test"
 import { testRender } from "@opentui/solid"
 import { onMount } from "solid-js"
-import { DialogSessionList, compareSessionDirectories } from "../../../src/component/dialog-session-list"
+import {
+  DialogSessionList,
+  compareSessionDirectories,
+  resetLastOpenedSessionID,
+} from "../../../src/component/dialog-session-list"
 import { ConfigProvider } from "../../../src/config"
 import { ArgsProvider } from "../../../src/context/args"
 import { ClientProvider } from "../../../src/context/client"
@@ -23,6 +27,10 @@ import { createApi, createEventStream, createFetch, json } from "../../fixture/t
 import { emptyThemeSource, tmpdir } from "../../fixture/fixture"
 import { TestTuiContexts } from "../../fixture/tui-environment"
 import { createTuiResolvedConfig } from "../../fixture/tui-runtime"
+
+beforeEach(() => {
+  resetLastOpenedSessionID()
+})
 
 test("scopes sessions to the active session location", async () => {
   const active = "/tmp/opencode/project-b"

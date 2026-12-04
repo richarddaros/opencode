@@ -1,19 +1,33 @@
 import { describe, expect } from "bun:test"
-import { Effect, Layer } from "effect"
+import { AI, AIError, FinishDetails, LanguageModel, Message, TextPart, type TextResponse } from "@opencode/ai/effect"
+import { OpenAIChat } from "@opencode/ai/internal/protocols"
+import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
+import { Config } from "@opencode/core/config"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { Location } from "@opencode/core/location"
+import { Model } from "@opencode/core/model"
+import { ModelResolver } from "@opencode/core/model-resolver"
 import { Permission } from "@opencode/core/permission"
+import { PermissionDecisionsStore } from "@opencode/core/permission/decisions-store"
 import { PermissionSaved } from "@opencode/core/permission/saved"
+import { PermissionValidator } from "@opencode/core/permission/validator"
 import { Project } from "@opencode/core/project"
 import { ProjectTable } from "@opencode/core/project/sql"
+import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import { SessionContext } from "@opencode/core/session/context"
+import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
+import { Document, Info as ConfigInfo } from "@opencode/schema/config"
+import { ConfigPolicy } from "@opencode/schema/config/policy"
 import { LayerNode } from "@opencode/util/effect/layer-node"
+import { Deferred, Effect, Fiber, Layer, Schema } from "effect"
 import { location } from "./fixture/location"
 import { testEffect } from "./lib/effect"
 
@@ -21,12 +35,25 @@ const current = Layer.succeed(
   Location.Service,
   Location.Service.of(location({ directory: AbsolutePath.make("/project") })),
 )
+const configTest = Config.testLayer()
 const it = testEffect(
-  AppNodeBuilder.build(
-    LayerNode.group([Database.node, Bus.node, SessionStore.node, PermissionSaved.node, Agent.node, Permission.node]),
-    [Location.node.replace(current)],
+  Layer.merge(
+    AppNodeBuilder.build(
+      LayerNode.group([Database.node, Bus.node, SessionStore.node, PermissionSaved.node, Agent.node, Permission.node]),
+      [Location.node.replace(current), Config.node.replace(configTest)],
+    ),
+    configTest,
   ),
 )
+
+const decodeConfig = Schema.decodeUnknownSync(ConfigInfo)
+const setPolicies = (...policies: ConfigPolicy.Info[]) =>
+  Effect.gen(function* () {
+    const config = yield* Config.Test
+    yield* config.setEntries(
+      policies.length ? [new Document({ type: "document", info: decodeConfig({ policies }) })] : [],
+    )
+  })
 
 function setup(sessionID: Session.ID, rules: Permission.Ruleset = [{ action: "*", resource: "*", effect: "ask" }]) {
   return Effect.gen(function* () {
@@ -71,21 +98,18 @@ describe("Permission with validator interception", () => {
 
       yield* setup(sessionID)
 
-      // Register validator that permits safe commands
       if (permissions.registerValidator) {
         yield* permissions.registerValidator((input) =>
           Effect.succeed(input.action === "bash" && input.resources.includes("ls") ? { verdict: "allow" } : undefined),
         )
       }
 
-      // Assert safe command: should resolve immediately without opening a human ask
       yield* permissions.assert({
         sessionID,
         action: "bash",
         resources: ["ls"],
       })
 
-      // Ensure no pending ask remains
       const pending = yield* permissions.list()
       expect(pending.length).toBe(0)
     }),
@@ -121,6 +145,263 @@ describe("Permission with validator interception", () => {
       if (result instanceof Permission.CorrectedError) {
         expect(result.feedback).toBe("Deleting root is not allowed")
       }
+    }),
+  )
+
+  it.effect("bypasses LLM validator when ManagedPolicy requires explicit human approval", () =>
+    Effect.gen(function* () {
+      const permissions = yield* Permission.Service
+      const sessionID = Session.ID.make("ses_required_policy")
+
+      yield* setup(sessionID, [{ action: "*", resource: "*", effect: "allow" }])
+      yield* setPolicies({ action: "experimental.tool.auto", resource: "shell:git push *", effect: "deny" })
+
+      let validatorCalls = 0
+      if (permissions.registerValidator) {
+        yield* permissions.registerValidator(() =>
+          Effect.sync(() => {
+            validatorCalls += 1
+            return { verdict: "allow" as const }
+          }),
+        )
+      }
+
+      const fiber = yield* permissions
+        .assert({
+          sessionID,
+          action: "shell",
+          resources: ["git push origin main"],
+        })
+        .pipe(Effect.forkChild)
+
+      yield* Effect.yieldNow
+      const pending = yield* permissions.forSession(sessionID)
+      expect(validatorCalls).toBe(0)
+      expect(pending).toHaveLength(1)
+      expect(pending[0]?.metadata?.required).toBe(true)
+
+      yield* permissions.reply({ requestID: pending[0]!.id, reply: "once" })
+      yield* Fiber.join(fiber)
+    }),
+  )
+})
+
+const testModelInfo = Model.Info.make(Model.Info.default(Provider.ID.make("test-provider"), Model.ID.make("validator")))
+const testLanguageModel = LanguageModel.make({
+  id: "validator",
+  provider: "test-provider",
+  api: OpenAIChat.api.with({ baseURL: "https://example.invalid/v1" }),
+})
+const testResolvedModel = SessionRunnerModel.resolved(testLanguageModel, testModelInfo)
+
+function textResponse(text: string): TextResponse {
+  return {
+    message: Message.assistant([TextPart.make(text)]),
+    finish: FinishDetails.make({ reason: "stop" }),
+  }
+}
+
+function buildValidatorRuntime(generate: AI.Interface["generate"]) {
+  const aiLayer = Layer.effect(
+    AI.Service,
+    Effect.gen(function* () {
+      const base = yield* AI.Service
+      return { ...base, generate }
+    }),
+  ).pipe(Layer.provide(TestLLM.testLayer()))
+  const modelsLayer = Layer.mock(Model.Service, {
+    small: () => Effect.undefined,
+    default: () => Effect.succeed(testModelInfo),
+  })
+  const resolverLayer = Layer.mock(ModelResolver.Service, {
+    resolve: () => Effect.succeed(testResolvedModel),
+    resolveModel: () => Effect.succeed(testResolvedModel),
+  })
+  const contextLayer = Layer.mock(SessionContext.Service, {
+    resolveModel: () => Effect.succeed(testResolvedModel),
+    request: {
+      primary: () => Effect.die("unused"),
+      compaction: () => Effect.die("unused"),
+      title: () => Effect.die("unused"),
+      generate: (input) =>
+        Effect.succeed({
+          event: {
+            sessionID: input.session.id,
+            agent: input.agent,
+            model: input.model.ref,
+            system: input.system,
+            messages: input.messages,
+            tools: {},
+            options: {},
+          },
+          request: {
+            model: input.model.model,
+            system: input.system,
+            messages: input.messages.filter((m): m is Message => true),
+            tools: [],
+          },
+          options: {},
+          retry: () => Effect.void,
+          executeTool: () => Effect.die("unused"),
+        }),
+    },
+  })
+
+  return AppNodeBuilder.build(
+    LayerNode.group([
+      Database.node,
+      Bus.node,
+      SessionStore.node,
+      PermissionSaved.node,
+      PermissionDecisionsStore.node,
+      Agent.node,
+      Permission.node,
+      PermissionValidator.node,
+    ]),
+    [
+      Location.node.replace(current),
+      LayerNodePlatform.aiClient.replace(aiLayer),
+      Model.node.replace(modelsLayer),
+      ModelResolver.node.replace(resolverLayer),
+      SessionContext.node.replace(contextLayer),
+    ],
+  )
+}
+
+function setupValidatorAgent(sessionID: Session.ID) {
+  return Effect.gen(function* () {
+    yield* setup(sessionID)
+    const agents = yield* Agent.Service
+    yield* agents.transform((editor) =>
+      editor.update(Agent.ID.make("command-validator"), (agent) => {
+        agent.name = Agent.Name.make("Command Validator")
+        agent.mode = "primary"
+        agent.hidden = true
+        agent.system = "Respond ALLOW, DENY <reason>, or UNCERTAIN <reason>."
+      }),
+    )
+  })
+}
+
+describe("PermissionValidator runtime with @opencode/ai/effect", () => {
+  const responses: Array<() => Effect.Effect<ReturnType<typeof textResponse>, AIError>> = []
+  let active = 0
+  let maxConcurrent = 0
+
+  const itRuntime = testEffect(
+    buildValidatorRuntime(() =>
+      Effect.gen(function* () {
+        const next = responses.shift()
+        if (!next) return textResponse("ALLOW")
+        active += 1
+        maxConcurrent = Math.max(maxConcurrent, active)
+        return yield* next().pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              active -= 1
+            }),
+          ),
+        )
+      }),
+    ),
+  )
+
+  itRuntime.effect("validates ALLOW, DENY, UNCERTAIN, fallback, audits decisions, and checks health", () =>
+    Effect.gen(function* () {
+      const permissions = yield* Permission.Service
+      const validator = yield* PermissionValidator.Service
+      const store = yield* PermissionDecisionsStore.Service
+      const sessionID = Session.ID.make("ses_validator_runtime")
+
+      yield* setupValidatorAgent(sessionID)
+
+      // ALLOW through Permission.assert -> auto-approved and persisted
+      responses.push(() => Effect.succeed(textResponse("ALLOW")))
+      yield* permissions.assert({
+        sessionID,
+        action: "bash",
+        resources: ["git status"],
+        metadata: { command: "git status" },
+      })
+      expect(yield* permissions.forSession(sessionID)).toHaveLength(0)
+
+      // DENY -> CorrectedError with reason and persisted
+      responses.push(() => Effect.succeed(textResponse("DENY Destructive command")))
+      const denied = yield* permissions
+        .assert({
+          sessionID,
+          action: "bash",
+          resources: ["rm -rf /tmp/x"],
+          metadata: { command: "rm -rf /tmp/x" },
+        })
+        .pipe(
+          Effect.flip,
+          Effect.catch((err) => Effect.succeed(err)),
+        )
+      expect(denied).toBeInstanceOf(Permission.CorrectedError)
+      if (denied instanceof Permission.CorrectedError) {
+        expect(denied.feedback).toBe("Destructive command")
+      }
+
+      // UNCERTAIN -> returns uncertain outcome directly
+      responses.push(() => Effect.succeed(textResponse("UNCERTAIN Ambiguous target")))
+      const uncertain = yield* validator.validate({
+        sessionID,
+        action: "bash",
+        resources: ["curl example.com"],
+      })
+      expect(uncertain).toEqual({
+        verdict: "uncertain",
+        reason: "Ambiguous target",
+        model: "test-provider/validator",
+      })
+
+      // Unparseable output -> fallback
+      responses.push(() => Effect.succeed(textResponse("maybe")))
+      const fallback = yield* validator.validate({
+        sessionID,
+        action: "bash",
+        resources: ["echo hi"],
+      })
+      expect(fallback).toEqual({
+        verdict: "fallback",
+        reason: "invalid",
+        model: "test-provider/validator",
+      })
+
+      // FIFO serialization per session
+      const gate = yield* Deferred.make<void>()
+      maxConcurrent = 0
+      responses.push(() =>
+        Effect.gen(function* () {
+          yield* Deferred.await(gate)
+          return textResponse("ALLOW")
+        }),
+      )
+      responses.push(() => Effect.succeed(textResponse("ALLOW")))
+      const first = yield* validator
+        .validate({ sessionID, action: "bash", resources: ["ls -a"] })
+        .pipe(Effect.forkChild)
+      const second = yield* validator
+        .validate({ sessionID, action: "bash", resources: ["pwd"] })
+        .pipe(Effect.forkChild)
+      yield* Effect.yieldNow
+      yield* Deferred.succeed(gate, undefined)
+      expect((yield* Fiber.join(first))?.verdict).toBe("allow")
+      expect((yield* Fiber.join(second))?.verdict).toBe("allow")
+      expect(maxConcurrent).toBe(1)
+
+      // Audit rows persisted in permission_decisions
+      const rows = yield* store.listBySession(sessionID)
+      expect(rows.map((r) => r.verdict)).toEqual(["allow", "deny", "uncertain", "fallback", "allow", "allow"])
+      expect(rows.every((r) => r.model === "test-provider/validator")).toBe(true)
+
+      // health() exercises ai.request + Message.text + caching
+      responses.push(() => Effect.succeed(textResponse("ALLOW")))
+      const h1 = yield* validator.health()
+      const h2 = yield* validator.health()
+      expect(h1).toEqual({ ok: true, model: "test-provider/validator" })
+      expect(h2).toEqual(h1)
     }),
   )
 })

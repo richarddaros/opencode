@@ -1219,7 +1219,7 @@ export function Prompt(props: PromptProps) {
             setStore("mode", item.mode ?? "normal")
             restoreExtmarksFromPrompt(item)
             input.cursorOffset = 0
-            setStore("historyBadge", historyBadgeFor(item))
+            setStore("historyBadge", history.browsing() ? historyBadgeFor(item) : null)
           },
         },
       ],
@@ -1260,7 +1260,7 @@ export function Prompt(props: PromptProps) {
             setStore("mode", item.mode ?? "normal")
             restoreExtmarksFromPrompt(item)
             input.cursorOffset = measure(item.text)
-            setStore("historyBadge", historyBadgeFor(item))
+            setStore("historyBadge", history.browsing() ? historyBadgeFor(item) : null)
           },
         },
       ],
