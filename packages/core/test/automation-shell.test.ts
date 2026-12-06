@@ -7,6 +7,7 @@ import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Instance } from "@opencode/core/instance/service"
 import { Permission } from "@opencode/core/permission"
+import { PermissionValidator } from "@opencode/core/permission/validator"
 import { PersistentPty } from "@opencode/core/persistent-pty"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Session } from "@opencode/core/session"
@@ -31,6 +32,12 @@ const it = testEffect(
   AppNodeBuilder.build(LayerNode.group([Automation.node, Bus.node, Database.node, Instance.node, Session.node]), [
     offlineModels,
     PersistentPty.node.replace(disabledPersistentPtyLayer),
+    PermissionValidator.node.replace(
+      Layer.mock(PermissionValidator.Service, {
+        validate: () => Effect.succeed(undefined),
+        health: () => Effect.succeed({ ok: false, reason: "disabled in automation shell tests" }),
+      }),
+    ),
     SessionExecution.node.replace(
       Layer.mock(SessionExecution.Service, { wake: () => Effect.die("Shell actions must not wake a session") }),
     ),
