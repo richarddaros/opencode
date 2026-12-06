@@ -18,6 +18,8 @@ export const dict = {
   "automations.action.pause": "Pause",
   "automations.action.resume": "Resume",
   "automations.action.runNow": "Run now",
+  "automations.action.running": "Running…",
+  "automations.status.running": "Running",
   "automations.trigger.at": "Once, {{date}}",
   "automations.trigger.every": "Every {{interval}}",
   "automations.trigger.daily": "Every day at {{time}}",
@@ -1012,7 +1014,7 @@ export const dict = {
   "settings.experimental.row.newCodeModeTimeline.description":
     "Flatten Code Mode scripts into native timeline rows when New timeline is enabled",
   "settings.experimental.row.questionComposer.title": "New question UI",
-  "settings.experimental.row.questionComposer.description": "Answer questions from the composer",
+  "settings.experimental.row.questionComposer.description": "Answer with a click, a number key or by typing",
   "settings.experimental.row.tabGroups.title": "Tab groups",
   "settings.experimental.row.tabGroups.description": "Group session tabs in side tabs with inline session search",
   "settings.experimental.row.sidebarOrganize.title": "Organize vertical sidebar",
