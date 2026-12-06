@@ -316,8 +316,6 @@ export function DialogSessionList() {
       }
       options={options()}
       categorySort={compareSessionDirectories}
-      fullHeight={true}
-      scrollbarVisible={true}
       preserveSelection={true}
       skipFilter={true}
       current={currentSessionID()}
