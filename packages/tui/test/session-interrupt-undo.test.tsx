@@ -66,7 +66,7 @@ async function interrupt(input: { content: unknown[]; draft?: string }) {
   await waitForHighlightedFrame(app, (frame) => frame.includes(ask.text) && frame.includes("interrupt"))
   if (input.draft) await app.mockInput.typeText(input.draft)
   app.mockInput.pressEscape()
-  await app.waitForFrame((frame) => frame.includes("again to interrupt"))
+  await app.waitForFrame((frame) => frame.includes(input.draft ? "again to clear" : "again to interrupt"))
   app.mockInput.pressEscape()
   return Object.assign(app, { calls })
 }
@@ -84,7 +84,6 @@ test("interrupting before the model answers with text or a tool call takes the p
 
 test.each([
   ["after the model answered", { content: [{ type: "text", text: "Here you go" }] }, [INTERRUPT, WAIT]],
-  ["with a draft in the composer", { content: [], draft: "something else" }, [INTERRUPT]],
 ])(
   "interrupting %s only interrupts",
   async (_name, input, expected) => {
@@ -96,3 +95,10 @@ test.each([
   },
   20000,
 )
+
+test("escape with a draft in the composer stashes it instead of interrupting", async () => {
+  await using app = await interrupt({ content: [], draft: "something else" })
+
+  await app.waitForFrame((frame) => !frame.includes("something else"))
+  expect(app.calls).toEqual([])
+}, 20000)
