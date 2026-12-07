@@ -294,6 +294,8 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
     dialogSelectContentWidth(Math.min(dialogWidth(dialog.size), dimensions().width)),
   )
   const height = createMemo(() => Math.min(rows(), limit()))
+  // The dialog sits a quarter of the way down and adds its header, filter and footer rows around the list.
+  const fullHeight = createMemo(() => dimensions().height - Math.floor(dimensions().height / 4) - 8)
 
   const selected = createMemo(() => flat()[store.selected])
   const detailView = () => {
@@ -797,7 +799,7 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
             ref={(r: ScrollBoxRenderable) => {
               scroll = r
             }}
-            maxHeight={props.fullHeight ? undefined : height()}
+            maxHeight={props.fullHeight ? fullHeight() : height()}
             flexGrow={props.fullHeight ? 1 : undefined}
             minHeight={props.fullHeight ? 0 : undefined}
           >

@@ -138,6 +138,95 @@ test("scopes sessions to the active session location", async () => {
   }
 })
 
+test("a long session list keeps its header and scrollbar in a 100x30 terminal", async () => {
+  const active = "/tmp/opencode/project-long"
+  const events = createEventStream()
+  const sessions = Array.from({ length: 25 }, (_, index) => ({
+    id: `ses_long_${String(index).padStart(2, "0")}`,
+    projectID: "proj_long",
+    cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    time: { created: Date.now() - 60_000, updated: Date.now() - index * 60_000 },
+    title: `Load session ${String(index).padStart(2, "0")}`,
+    location: { directory: active },
+  }))
+  const calls = createFetch((url) => {
+    if (url.pathname === "/api/location") {
+      return json({ directory: active, project: { id: "proj_long", directory: active, canonical: active } })
+    }
+    if (url.pathname !== "/api/session") return undefined
+    const parentID = url.searchParams.get("parentID")
+    if (parentID && parentID !== "null") return json({ data: [], cursor: {} })
+    return json({ data: sessions, cursor: {} })
+  }, events)
+  const temporary = await tmpdir()
+  let storage!: ReturnType<typeof useStorage>
+
+  function Probe() {
+    const data = useData()
+    const dialog = useDialog()
+    const route = useRoute()
+    storage = useStorage()
+    onMount(() => {
+      for (const session of sessions) data.session.remember(session)
+      route.navigate({ type: "session", sessionID: "ses_long_00" })
+      dialog.replace(() => <DialogSessionList />)
+    })
+    return null
+  }
+
+  const app = await testRender(
+    () => (
+      <TestTuiContexts paths={{ state: temporary.path }}>
+        <TuiAppProvider value={{ name: "test", version: "test", channel: "test" }}>
+          <StorageProvider>
+            <ArgsProvider>
+              <ConfigProvider config={createTuiResolvedConfig()}>
+                <Keymap.Provider>
+                  <ToastProvider>
+                    <RouteProvider>
+                      <ClientProvider api={createApi(calls.fetch)}>
+                        <PermissionProvider>
+                          <DataProvider directory={process.cwd()}>
+                            <LocationProvider>
+                              <SessionTabsProvider>
+                                <ThemeProvider mode="dark" source={emptyThemeSource}>
+                                  <LocalProvider>
+                                    <DialogProvider>
+                                      <Probe />
+                                    </DialogProvider>
+                                  </LocalProvider>
+                                </ThemeProvider>
+                              </SessionTabsProvider>
+                            </LocationProvider>
+                          </DataProvider>
+                        </PermissionProvider>
+                      </ClientProvider>
+                    </RouteProvider>
+                  </ToastProvider>
+                </Keymap.Provider>
+              </ConfigProvider>
+            </ArgsProvider>
+          </StorageProvider>
+        </TuiAppProvider>
+      </TestTuiContexts>
+    ),
+    { width: 100, height: 30, kittyKeyboard: true },
+  )
+  app.renderer.start()
+
+  try {
+    const frame = await app.waitForFrame((value) => value.includes("Sessions") && value.includes("Load session 00"))
+    const rows = frame.split("\n").filter((line) => line.includes("Load session"))
+    expect(rows.length).toBeGreaterThan(9)
+    expect(frame.split("\n").some((line) => /[█▐▌]\s*$/.test(line))).toBe(true)
+  } finally {
+    app.renderer.destroy()
+    await storage.flush()
+    await temporary[Symbol.asyncDispose]()
+  }
+})
+
 test("compareSessionDirectories sorts Pinned first and directories alphabetically with numeric collation", () => {
   expect(compareSessionDirectories("Pinned", "/a")).toBe(-1)
   expect(compareSessionDirectories("/a", "Pinned")).toBe(1)
