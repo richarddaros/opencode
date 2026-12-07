@@ -99,6 +99,8 @@ test.each([
 test("escape with a draft in the composer stashes it instead of interrupting", async () => {
   await using app = await interrupt({ content: [], draft: "something else" })
 
-  await app.waitForFrame((frame) => !frame.includes("something else"))
+  app.mockInput.pressArrow("up")
+  const frame = await app.waitForFrame((value) => value.includes("this session · stashed"))
+  expect(frame).toContain("something else")
   expect(app.calls).toEqual([])
 }, 20000)
