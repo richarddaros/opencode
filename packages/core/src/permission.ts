@@ -377,7 +377,9 @@ const layer = Layer.effect(
             if (result.effect === "deny") return yield* blocked(input, result)
             if (result.effect === "allow") return
 
-            if (validator && !result.required) {
+            // Uma mensagem só chega num ask quando um plugin explicou o motivo no hook evaluate: a decisão é do humano,
+            // não do validador LLM.
+            if (validator && !result.required && result.message === undefined) {
               const outcome = yield* restore(validator(input)).pipe(
                 Effect.catch((error) => {
                   if (error instanceof CorrectedError) return Effect.fail(error)

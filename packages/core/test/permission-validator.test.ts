@@ -15,6 +15,7 @@ import { Permission } from "@opencode/core/permission"
 import { PermissionDecisionsStore } from "@opencode/core/permission/decisions-store"
 import { PermissionSaved } from "@opencode/core/permission/saved"
 import { PermissionValidator } from "@opencode/core/permission/validator"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Project } from "@opencode/core/project"
 import { ProjectTable } from "@opencode/core/project/sql"
 import { Provider } from "@opencode/core/provider"
@@ -40,7 +41,15 @@ const configTest = Config.testLayer()
 const it = testEffect(
   Layer.merge(
     AppNodeBuilder.build(
-      LayerNode.group([Database.node, Bus.node, SessionStore.node, PermissionSaved.node, Agent.node, Permission.node]),
+      LayerNode.group([
+        Database.node,
+        Bus.node,
+        SessionStore.node,
+        PermissionSaved.node,
+        PluginHooks.node,
+        Agent.node,
+        Permission.node,
+      ]),
       [Location.node.replace(current), Config.node.replace(configTest)],
     ),
     configTest,
@@ -180,6 +189,49 @@ describe("Permission with validator interception", () => {
       expect(validatorCalls).toBe(0)
       expect(pending).toHaveLength(1)
       expect(pending[0]?.metadata?.required).toBe(true)
+
+      yield* permissions.reply({ requestID: pending[0]!.id, reply: "once" })
+      yield* Fiber.join(fiber)
+    }),
+  )
+
+  it.effect("asks the human directly when an evaluate hook gives a reason, and validates when it gives none", () =>
+    Effect.gen(function* () {
+      const permissions = yield* Permission.Service
+      const saved = yield* PermissionSaved.Service
+      const hooks = yield* PluginHooks.Service
+      const sessionID = Session.ID.make("ses_hook_message")
+
+      yield* setup(sessionID, [{ action: "*", resource: "*", effect: "allow" }])
+      // A saved "always" must not settle a request the hook sends back to the human.
+      yield* saved.add({ projectID: Project.ID.global, action: "shell", resources: ["terraform *"] })
+      yield* hooks.register("permission", "evaluate", (event) =>
+        Effect.sync(() => {
+          event.effect = "ask"
+          if (event.resources[0]?.startsWith("terraform")) event.message = "Confirme: terraform apply."
+        }),
+      )
+
+      const validated: string[] = []
+      if (permissions.registerValidator) {
+        yield* permissions.registerValidator((input) =>
+          Effect.sync(() => {
+            validated.push(...input.resources)
+            return { verdict: "allow" as const }
+          }),
+        )
+      }
+
+      yield* permissions.assert({ sessionID, action: "shell", resources: ["git clean -fdx"] })
+      expect(validated).toEqual(["git clean -fdx"])
+
+      const fiber = yield* permissions
+        .assert({ sessionID, action: "shell", resources: ["terraform apply"] })
+        .pipe(Effect.forkChild)
+      yield* Effect.yieldNow
+      const pending = yield* permissions.forSession(sessionID)
+      expect(validated).toEqual(["git clean -fdx"])
+      expect(pending.map((item) => item.message)).toEqual(["Confirme: terraform apply."])
 
       yield* permissions.reply({ requestID: pending[0]!.id, reply: "once" })
       yield* Fiber.join(fiber)
