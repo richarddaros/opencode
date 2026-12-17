@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test"
-import { AI, AIError, FinishDetails, LanguageModel, Message, TextPart, type TextResponse } from "@opencode/ai/effect"
-import { OpenAIChat } from "@opencode/ai/internal/protocols"
+import { AI, AIError, FinishDetails, Message, TextPart, type TextResponse } from "@opencode/ai/effect"
+import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
@@ -28,6 +28,7 @@ import { Document, Info as ConfigInfo } from "@opencode/schema/config"
 import { ConfigPolicy } from "@opencode/schema/config/policy"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Deferred, Effect, Fiber, Layer, Schema } from "effect"
+import { languageModel } from "../../ai/test/lib/model"
 import { location } from "./fixture/location"
 import { testEffect } from "./lib/effect"
 
@@ -220,10 +221,10 @@ describe("Permission with validator interception", () => {
 })
 
 const testModelInfo = Model.Info.make(Model.Info.default(Provider.ID.make("test-provider"), Model.ID.make("validator")))
-const testLanguageModel = LanguageModel.make({
+const testLanguageModel = languageModel({
   id: "validator",
   provider: "test-provider",
-  api: OpenAIChat.api.with({ baseURL: "https://example.invalid/v1" }),
+  api: ChatCompletions.with({ baseURL: "https://example.invalid/v1" }),
 })
 const testResolvedModel = SessionRunnerModel.resolved(testLanguageModel, testModelInfo)
 
@@ -241,7 +242,7 @@ function buildValidatorRuntime(generate: AI.Interface["generate"]) {
       const base = yield* AI.Service
       return { ...base, generate }
     }),
-  ).pipe(Layer.provide(TestLLM.testLayer()))
+  ).pipe(Layer.provide(TestLLM.layer()))
   const modelsLayer = Layer.mock(Model.Service, {
     small: () => Effect.undefined,
     default: () => Effect.succeed(testModelInfo),
