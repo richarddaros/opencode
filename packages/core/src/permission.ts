@@ -285,7 +285,11 @@ const layer = Layer.effect(
         effect,
       })
       const unattended = yield* Unattended
-      if (event.effect !== "deny" && policy?.effect === "ask") {
+      // Uma mensagem só chega num ask quando um plugin explicou o motivo no hook evaluate. Vale como a policy que exige
+      // confirmação: pula o validador LLM, não vira "always", os clientes em modo automático não respondem por ele e, sem
+      // ninguém presente, é negado mesmo com regra allow da automação.
+      const explained = event.effect === "ask" && event.message !== undefined
+      if (event.effect !== "deny" && (policy?.effect === "ask" || explained)) {
         if (unattended === undefined)
           return { effect: "ask" as const, message: event.message, policy: effective, required: true }
         return {
@@ -295,10 +299,6 @@ const layer = Layer.effect(
         }
       }
       const save = saveDenied ? undefined : input.save
-      // Uma mensagem só chega num ask quando um plugin explicou o motivo no hook evaluate. `required` leva a decisão
-      // sempre ao humano: pula o validador LLM, não vira "always" e os clientes em modo automático não respondem por ele.
-      if (event.effect === "ask" && event.message !== undefined && unattended === undefined)
-        return { effect: "ask" as const, message: event.message, policy: effective, required: true }
       if (event.effect !== "ask" || unattended === undefined)
         return { effect: event.effect, message: event.message, policy: effective, save }
       // When an evaluate hook downgraded `allow` to `ask`, unattended rules must explicitly allow the request

@@ -317,6 +317,28 @@ describe("Permission", () => {
     }),
   )
 
+  it.effect("denies an explained ask when nobody is present, even with an Unattended allow", () =>
+    Effect.gen(function* () {
+      yield* setup([{ action: "read", resource: "*", effect: "allow" }])
+      const hooks = yield* PluginHooks.Service
+      const service = yield* Permission.Service
+      let message: string | undefined
+      yield* hooks.register("permission", "evaluate", (event) =>
+        Effect.sync(() => {
+          event.effect = "ask"
+          event.message = message
+        }),
+      )
+      const assert = () =>
+        service
+          .assert(assertion())
+          .pipe(Effect.provideService(Permission.Unattended, [{ action: "*", resource: "*", effect: "allow" }]))
+      yield* assert()
+      message = "plugin reason"
+      expect(yield* assert().pipe(Effect.flip)).toBeInstanceOf(Permission.BlockedError)
+    }),
+  )
+
   it.effect("evaluates against an explicit agent", () =>
     Effect.gen(function* () {
       yield* setup([{ action: "read", resource: "*", effect: "allow" }])
