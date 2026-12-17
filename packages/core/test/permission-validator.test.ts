@@ -226,12 +226,15 @@ describe("Permission with validator interception", () => {
       expect(validated).toEqual(["git clean -fdx"])
 
       const fiber = yield* permissions
-        .assert({ sessionID, action: "shell", resources: ["terraform apply"] })
+        .assert({ sessionID, action: "shell", resources: ["terraform apply"], save: ["terraform *"] })
         .pipe(Effect.forkChild)
       yield* Effect.yieldNow
       const pending = yield* permissions.forSession(sessionID)
       expect(validated).toEqual(["git clean -fdx"])
       expect(pending.map((item) => item.message)).toEqual(["Confirme: terraform apply."])
+      // `required` is what keeps clients in auto mode from answering for the human, and drops "Allow always".
+      expect(pending[0]?.metadata?.required).toBe(true)
+      expect(pending[0]?.save).toBeUndefined()
 
       yield* permissions.reply({ requestID: pending[0]!.id, reply: "once" })
       yield* Fiber.join(fiber)
@@ -470,9 +473,7 @@ describe("PermissionValidator runtime with @opencode/ai/effect", () => {
       const first = yield* validator
         .validate({ sessionID, action: "bash", resources: ["ls -a"] })
         .pipe(Effect.forkChild)
-      const second = yield* validator
-        .validate({ sessionID, action: "bash", resources: ["pwd"] })
-        .pipe(Effect.forkChild)
+      const second = yield* validator.validate({ sessionID, action: "bash", resources: ["pwd"] }).pipe(Effect.forkChild)
       yield* Effect.yieldNow
       yield* Deferred.succeed(gate, undefined)
       expect((yield* Fiber.join(first))?.verdict).toBe("allow")

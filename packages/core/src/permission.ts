@@ -295,6 +295,10 @@ const layer = Layer.effect(
         }
       }
       const save = saveDenied ? undefined : input.save
+      // Uma mensagem só chega num ask quando um plugin explicou o motivo no hook evaluate. `required` leva a decisão
+      // sempre ao humano: pula o validador LLM, não vira "always" e os clientes em modo automático não respondem por ele.
+      if (event.effect === "ask" && event.message !== undefined && unattended === undefined)
+        return { effect: "ask" as const, message: event.message, policy: effective, required: true }
       if (event.effect !== "ask" || unattended === undefined)
         return { effect: event.effect, message: event.message, policy: effective, save }
       // When an evaluate hook downgraded `allow` to `ask`, unattended rules must explicitly allow the request
@@ -377,9 +381,7 @@ const layer = Layer.effect(
             if (result.effect === "deny") return yield* blocked(input, result)
             if (result.effect === "allow") return
 
-            // Uma mensagem só chega num ask quando um plugin explicou o motivo no hook evaluate: a decisão é do humano,
-            // não do validador LLM.
-            if (validator && !result.required && result.message === undefined) {
+            if (validator && !result.required) {
               const outcome = yield* restore(validator(input)).pipe(
                 Effect.catch((error) => {
                   if (error instanceof CorrectedError) return Effect.fail(error)
