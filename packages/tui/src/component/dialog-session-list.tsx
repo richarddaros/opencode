@@ -168,7 +168,7 @@ export function DialogSessionList() {
     return hint && local.session.slots().length > 0 ? [{ title: "switch", label: hint }] : []
   })
   let selectRef: DialogSelectRef<string> | undefined
-  const initialFocus = () => lastOpenedSessionID ?? currentSessionID()
+  const initialFocus = () => currentSessionID() ?? lastOpenedSessionID
 
   const [restored, setRestored] = createSignal(false)
   createEffect(() => {

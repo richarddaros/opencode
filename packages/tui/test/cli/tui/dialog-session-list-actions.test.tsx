@@ -282,3 +282,20 @@ for (const scenario of [
     const frame = await setup.app.waitForFrame((frame) => frame.includes("again to confirm"))
     expect(frame).not.toContain(scenario.deletes)
   })
+
+test("the cursor starts on the current session, not on the last one opened from the list", async () => {
+  const now = Date.now()
+  const sessions = [session("ses_A", "AlphaRow", now - 2), session("ses_B", "BetaRow", now - 1)]
+  {
+    await using setup = await renderSessionList(sessions, undefined, { current: "ses_A" })
+    await setup.app.waitForFrame((frame) => frame.includes("AlphaRow") && frame.includes("BetaRow"))
+    setup.app.mockInput.pressEnter()
+    await setup.app.waitForFrame((frame) => !frame.includes("BetaRow"))
+  }
+  await using setup = await renderSessionList(sessions, undefined, { current: "ses_B" })
+  await setup.app.waitForFrame((frame) => frame.includes("AlphaRow") && frame.includes("BetaRow"))
+  setup.app.mockInput.pressKey("d", { ctrl: true })
+  const frame = await setup.app.waitForFrame((frame) => frame.includes("again to confirm"))
+  expect(frame).toContain("AlphaRow")
+  expect(frame).not.toContain("BetaRow")
+})
