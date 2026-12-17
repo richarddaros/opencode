@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createResource, createSignal, onMount, Show, type JSX } from "solid-js"
+import { createEffect, createMemo, createResource, createSignal, onMount, Show, untrack, type JSX } from "solid-js"
 import path from "path"
 import type { SessionInfo } from "@opencode/client"
 import { Project } from "@opencode/schema/project"
@@ -173,10 +173,18 @@ export function DialogSessionList() {
   const [restored, setRestored] = createSignal(false)
   createEffect(() => {
     if (restored()) return
-    const target = lastOpenedSessionID
+    const target = initialFocus()
     if (!target) return
-    if (!sessionMap().size) return
-    selectRef?.moveTo(target)
+    if (filter().trim()) return void setRestored(true)
+    // Pins render before the list loads, so wait for the target itself, until the list is in.
+    if (!sessionMap().has(target)) {
+      if (!searchResults.loading && searchResults.latest) setRestored(true)
+      return
+    }
+    // With pins the dialog starts on the first one: anywhere else means the user already moved.
+    const top = untrack(options)[0]
+    const selected = untrack(() => selectRef?.selected?.value)
+    if (top?.category !== "Pinned" || selected === undefined || selected === top.value) selectRef?.moveTo(target)
     setRestored(true)
   })
 
@@ -467,10 +475,7 @@ export function sessionStatusGutter(
         ? statusIcon.color
         : theme.text.feedback.warning.base
     return (fg: RGBA) => (
-      <text
-        fg={fg === theme.text.action.primary.focused ? fg : color}
-        attributes={TextAttributes.BOLD}
-      >
+      <text fg={fg === theme.text.action.primary.focused ? fg : color} attributes={TextAttributes.BOLD}>
         {icon}
       </text>
     )
@@ -478,9 +483,7 @@ export function sessionStatusGutter(
   if (running) return (color: RGBA) => <Spinner color={color} />
   if (typeof statusIcon === "object" && statusIcon !== null && "icon" in statusIcon) {
     return (fg: RGBA) => (
-      <text fg={fg === theme.text.action.primary.focused ? fg : statusIcon.color}>
-        {statusIcon.icon}
-      </text>
+      <text fg={fg === theme.text.action.primary.focused ? fg : statusIcon.color}>{statusIcon.icon}</text>
     )
   }
   const effectiveFallback = typeof statusIcon === "function" ? statusIcon : fallback

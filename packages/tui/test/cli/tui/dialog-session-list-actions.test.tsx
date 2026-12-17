@@ -250,3 +250,35 @@ test("a running current session keeps the current marker color on its spinner", 
   expect(spinner("session-B")).toEqual(selected)
   expect(spinner("session-A")).not.toEqual(selected)
 })
+
+for (const scenario of [
+  { name: "without pins", pinned: [], down: 0, deletes: "BetaRow" },
+  { name: "with a pin shown before the list", pinned: ["ses_P"], down: 0, deletes: "BetaRow" },
+  { name: "unless the user already moved between pins", pinned: ["ses_P", "ses_Q"], down: 1, deletes: "SecondPin" },
+])
+  test(`the cursor starts on the current session ${scenario.name}`, async () => {
+    const now = Date.now()
+    const gate = Promise.withResolvers<void>()
+    await using setup = await renderSessionList(
+      [
+        session("ses_P", "FirstPin", now - 4),
+        session("ses_Q", "SecondPin", now - 3),
+        session("ses_A", "AlphaRow", now - 2),
+        session("ses_B", "BetaRow", now - 1),
+      ],
+      async (url) => {
+        if (url.pathname === "/api/session" && url.searchParams.get("limit") === "50") await gate.promise
+        return undefined
+      },
+      { current: "ses_B", pinned: scenario.pinned },
+    )
+    if (scenario.pinned.length)
+      await setup.app.waitForFrame((frame) => frame.includes("FirstPin") && !frame.includes("AlphaRow"))
+    for (let i = 0; i < scenario.down; i++) setup.app.mockInput.pressArrow("down")
+    gate.resolve()
+    await setup.app.waitForFrame((frame) => frame.includes("AlphaRow") && frame.includes("BetaRow"))
+
+    setup.app.mockInput.pressKey("d", { ctrl: true })
+    const frame = await setup.app.waitForFrame((frame) => frame.includes("again to confirm"))
+    expect(frame).not.toContain(scenario.deletes)
+  })
