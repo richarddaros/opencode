@@ -278,7 +278,7 @@ it.live(
             return {
               session,
               form,
-              permission: { ...permission, message: config.tool },
+              permission: { ...permission, message: config.tool, metadata: { required: true } },
               foreignForm,
               foreignPermission,
             }
